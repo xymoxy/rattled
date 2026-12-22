@@ -6,9 +6,9 @@
 
 Free. For Macs with Apple silicon (M1 or later) and macOS 15 or later. Nothing else to install.
 
-[![RATTLED: watch the trailer](docs/hero.jpg)](https://github.com/xymoxy/rattled/releases/latest/download/RATTLED-trailer.mp4)
+[![RATTLED: watch the trailer](docs/hero.gif)](https://github.com/xymoxy/rattled/releases/latest/download/RATTLED-trailer.mp4)
 
-[Watch the trailer](https://github.com/xymoxy/rattled/releases/latest/download/RATTLED-trailer.mp4) (67 seconds, with sound)
+[Watch the full trailer](https://github.com/xymoxy/rattled/releases/latest/download/RATTLED-trailer.mp4) (67 seconds, with sound)
 
 ## Opening it for the first time
 
@@ -42,7 +42,7 @@ Stay alive. The hero attacks alone, and you choose where to run and which powers
 | | |
 |---|---|
 | ![Ten million rats on the plain](docs/swarm.jpg) | ![Rats carried off inside a wave](docs/wave.jpg) |
-| ![A black hole swallows the swarm](docs/hole.jpg) | ![Rats climb on each other to reach the flying hero](docs/climb.jpg) |
+| ![A black hole swallows the swarm](docs/hole.gif) | ![Rats climb on each other to reach the flying hero](docs/climb.gif) |
 
 - **The world falls apart around you.** Fire rains, floods come, the sky tears open into a black hole, and the ground breaks into islands that rise with the rats still on them.
 - **You throw the waves.** They pick the rats up and carry them away.

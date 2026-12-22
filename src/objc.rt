@@ -1,0 +1,181 @@
+//! The macOS functions that the game calls: Objective-C messages, Metal, CoreText and OpenAL.
+
+use std::ffi::{c_char, c_void};
+
+pub type Id = *mut c_void;
+pub type Sel = *const c_void;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Size { pub w: f64, pub h: f64 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Point { pub x: f64, pub y: f64 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Viewport { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub near: f64, pub far: f64 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Region { pub x: usize, pub y: usize, pub z: usize, pub w: usize, pub h: usize, pub d: usize }
+
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> Id;
+    fn sel_registerName(name: *const c_char) -> Sel;
+    pub fn objc_autoreleasePoolPush() -> Id;
+    pub fn objc_autoreleasePoolPop(p: Id);
+    pub fn MTLCreateSystemDefaultDevice() -> Id;
+    pub fn proc_pid_rusage(pid: i32, flavor: i32, out: *mut u64) -> i32;
+
+    // A message has the type of its method, so each shape gets a name.
+    #[link_name = "objc_msgSend"] fn send0(o: Id, s: Sel) -> Id;
+    #[link_name = "objc_msgSend"] fn send1(o: Id, s: Sel, a: Id) -> Id;
+    #[link_name = "objc_msgSend"] fn send2(o: Id, s: Sel, a: Id, b: Id) -> Id;
+    #[link_name = "objc_msgSend"] fn send3(o: Id, s: Sel, a: Id, b: Id, c: Id) -> Id;
+    #[link_name = "objc_msgSend"] fn send_u(o: Id, s: Sel, a: usize) -> Id;
+    #[link_name = "objc_msgSend"] fn send_uu(o: Id, s: Sel, a: usize, b: usize) -> Id;
+    #[link_name = "objc_msgSend"] fn send_iuu(o: Id, s: Sel, a: Id, b: usize, c: usize) -> Id;
+    #[link_name = "objc_msgSend"] fn send_iu(o: Id, s: Sel, a: Id, b: usize) -> Id;
+    #[link_name = "objc_msgSend"] fn send_b(o: Id, s: Sel, a: bool) -> Id;
+    #[link_name = "objc_msgSend"] fn send_f(o: Id, s: Sel, a: f64) -> Id;
+    #[link_name = "objc_msgSend"] fn send_if(o: Id, s: Sel, a: Id, b: f64) -> Id;
+    #[link_name = "objc_msgSend"] fn send_fff(o: Id, s: Sel, a: f32, b: f32, c: f32) -> Id;
+    #[link_name = "objc_msgSend"] fn send_rect(o: Id, s: Sel, a: Rect) -> Id;
+    #[link_name = "objc_msgSend"] fn send_size(o: Id, s: Sel, a: Size) -> Id;
+    #[link_name = "objc_msgSend"] fn send_view(o: Id, s: Sel, a: Viewport) -> Id;
+    #[link_name = "objc_msgSend"] fn get_f(o: Id, s: Sel) -> f64;
+    #[link_name = "objc_msgSend"] fn get_u(o: Id, s: Sel) -> usize;
+    #[link_name = "objc_msgSend"] fn get_u16(o: Id, s: Sel) -> u16;
+    #[link_name = "objc_msgSend"] fn get_b(o: Id, s: Sel) -> bool;
+    #[link_name = "objc_msgSend"] fn get_rect(o: Id, s: Sel) -> Rect;
+    #[link_name = "objc_msgSend"] fn get_point(o: Id, s: Sel) -> Point;
+    #[link_name = "objc_msgSend"] fn window_init(o: Id, s: Sel, r: Rect, style: usize, backing: usize, defer: bool) -> Id;
+    #[link_name = "objc_msgSend"] fn next_event(o: Id, s: Sel, mask: usize, date: Id, mode: Id, take: bool) -> Id;
+    #[link_name = "objc_msgSend"] fn draw_(o: Id, s: Sel, kind: usize, start: usize, count: usize, instances: usize, base: usize);
+    #[link_name = "objc_msgSend"] fn draw_indexed_(o: Id, s: Sel, kind: usize, count: usize, ty: usize, buffer: Id, offset: usize, instances: usize, base_vertex: isize, base: usize);
+    #[link_name = "objc_msgSend"] fn replace_(o: Id, s: Sel, r: Region, level: usize, bytes: *const u8, row: usize);
+    #[link_name = "objc_msgSend"] fn get_bytes_(o: Id, s: Sel, bytes: *mut u8, row: usize, r: Region, level: usize);
+
+    // CoreGraphics and CoreText, for the font.
+    pub fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    pub fn CGColorSpaceCreateDeviceGray() -> Id;
+    pub fn CGBitmapContextCreate(data: *mut u8, w: usize, h: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    pub fn CGContextSetGrayFillColor(c: Id, g: f64, a: f64);
+    pub fn CGContextRelease(c: Id);
+    pub fn CTFontCreateWithName(name: Id, size: f64, matrix: Id) -> Id;
+    pub fn CTFontGetGlyphsForCharacters(f: Id, chars: *const u16, glyphs: *mut u16, n: isize) -> bool;
+    pub fn CTFontGetAdvancesForGlyphs(f: Id, orient: u32, glyphs: *const u16, advances: Id, n: isize) -> f64;
+    pub fn CTFontDrawGlyphs(f: Id, glyphs: *const u16, at: *const Point, n: usize, c: Id);
+
+    // OpenAL, for sound.
+    pub fn alcOpenDevice(name: Id) -> Id;
+    pub fn alcCreateContext(d: Id, attributes: Id) -> Id;
+    pub fn alcMakeContextCurrent(c: Id) -> i8;
+    pub fn alGenSources(n: i32, s: *mut u32);
+    pub fn alGenBuffers(n: i32, b: *mut u32);
+    pub fn alBufferData(b: u32, format: i32, data: *const i16, size: i32, rate: i32);
+    pub fn alSourceQueueBuffers(s: u32, n: i32, b: *const u32);
+    pub fn alSourceUnqueueBuffers(s: u32, n: i32, b: *mut u32);
+    pub fn alGetSourcei(s: u32, what: i32, v: *mut i32);
+    pub fn alSourcePlay(s: u32);
+}
+
+// Each text ends in a zero byte, for C.
+pub fn class(name: &str) -> Id { unsafe { objc_getClass(name.as_ptr() as *const c_char) } }
+pub fn sel(name: &str) -> Sel { unsafe { sel_registerName(name.as_ptr() as *const c_char) } }
+pub fn null() -> Id { std::ptr::null_mut() }
+
+pub fn m0(o: Id, s: &str) -> Id { unsafe { send0(o, sel(s)) } }
+pub fn m1(o: Id, s: &str, a: Id) -> Id { unsafe { send1(o, sel(s), a) } }
+pub fn m2(o: Id, s: &str, a: Id, b: Id) -> Id { unsafe { send2(o, sel(s), a, b) } }
+pub fn m3(o: Id, s: &str, a: Id, b: Id, c: Id) -> Id { unsafe { send3(o, sel(s), a, b, c) } }
+pub fn mu(o: Id, s: &str, a: usize) -> Id { unsafe { send_u(o, sel(s), a) } }
+pub fn muu(o: Id, s: &str, a: usize, b: usize) -> Id { unsafe { send_uu(o, sel(s), a, b) } }
+pub fn miu(o: Id, s: &str, a: Id, b: usize) -> Id { unsafe { send_iu(o, sel(s), a, b) } }
+pub fn miuu(o: Id, s: &str, a: Id, b: usize, c: usize) -> Id { unsafe { send_iuu(o, sel(s), a, b, c) } }
+pub fn mb(o: Id, s: &str, a: bool) -> Id { unsafe { send_b(o, sel(s), a) } }
+pub fn mf(o: Id, s: &str, a: f64) -> Id { unsafe { send_f(o, sel(s), a) } }
+pub fn mif(o: Id, s: &str, a: Id, b: f64) -> Id { unsafe { send_if(o, sel(s), a, b) } }
+pub fn mfff(o: Id, s: &str, a: f32, b: f32, c: f32) -> Id { unsafe { send_fff(o, sel(s), a, b, c) } }
+pub fn mrect(o: Id, s: &str, a: Rect) -> Id { unsafe { send_rect(o, sel(s), a) } }
+pub fn msize(o: Id, s: &str, a: Size) -> Id { unsafe { send_size(o, sel(s), a) } }
+pub fn mview(o: Id, s: &str, a: Viewport) -> Id { unsafe { send_view(o, sel(s), a) } }
+pub fn gf(o: Id, s: &str) -> f64 { unsafe { get_f(o, sel(s)) } }
+pub fn gu(o: Id, s: &str) -> usize { unsafe { get_u(o, sel(s)) } }
+pub fn gu16(o: Id, s: &str) -> u16 { unsafe { get_u16(o, sel(s)) } }
+pub fn gb(o: Id, s: &str) -> bool { unsafe { get_b(o, sel(s)) } }
+pub fn grect(o: Id, s: &str) -> Rect { unsafe { get_rect(o, sel(s)) } }
+pub fn gpoint(o: Id, s: &str) -> Point { unsafe { get_point(o, sel(s)) } }
+
+pub fn new_window(r: Rect, style: usize) -> Id {
+    let w = m0(class("NSWindow\0"), "alloc\0");
+    unsafe { window_init(w, sel("initWithContentRect:styleMask:backing:defer:\0"), r, style, 2, false) }
+}
+pub fn poll_event(app: Id, mode: Id) -> Id {
+    unsafe { next_event(app, sel("nextEventMatchingMask:untilDate:inMode:dequeue:\0"), usize::MAX, null(), mode, true) }
+}
+pub fn draw(e: Id, kind: usize, count: usize, instances: usize, base: usize) {
+    unsafe { draw_(e, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:\0"), kind, 0, count, instances, base) }
+}
+/// Draws one point for each number from `first` on.
+pub fn draw_points(e: Id, first: usize, count: usize) {
+    unsafe { draw_(e, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:\0"), 0, first, count, 1, 0) }
+}
+
+/// Memory that this program writes and the graphics processor reads.
+pub struct SharedBuffer { pub id: Id, pub address: usize, pub bytes: usize }
+
+impl SharedBuffer {
+    pub fn new(bytes: usize) -> SharedBuffer {
+        if bytes == 0 { return SharedBuffer { id: null(), address: 0, bytes: 0 }; }
+        let device = unsafe { MTLCreateSystemDefaultDevice() };
+        let id = muu(device, "newBufferWithLength:options:\0", bytes, 0);
+        m0(device, "release\0");
+        if id.is_null() { return SharedBuffer { id, address: 0, bytes: 0 }; }
+        SharedBuffer { id, address: m0(id, "contents\0") as usize, bytes }
+    }
+}
+
+// Frames that still read the memory keep it alive until they are done.
+impl Drop for SharedBuffer { fn drop(&mut self) { if !self.id.is_null() { m0(self.id, "release\0"); } } }
+
+pub fn draw_indexed(e: Id, count: usize, buffer: Id, offset: usize, instances: usize, base_vertex: usize, base: usize) {
+    unsafe {
+        draw_indexed_(e, sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:\0"),
+            3, count, 1, buffer, offset, instances, base_vertex as isize, base)
+    }
+}
+pub fn upload(t: Id, w: usize, h: usize, bytes: &[u8], row: usize) {
+    let r = Region { x: 0, y: 0, z: 0, w, h, d: 1 };
+    unsafe { replace_(t, sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"), r, 0, bytes.as_ptr(), row) }
+}
+pub fn download(t: Id, w: usize, h: usize, bytes: &mut [u8], row: usize) {
+    let r = Region { x: 0, y: 0, z: 0, w, h, d: 1 };
+    unsafe { get_bytes_(t, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:\0"), bytes.as_mut_ptr(), row, r, 0) }
+}
+
+pub fn text(s: &str) -> Id {
+    let mut z = String::from(s);
+    z.push('\0');
+    m1(class("NSString\0"), "stringWithUTF8String:\0", z.as_ptr() as Id)
+}
+
+/// The UTF-8 text of an `NSString`.
+pub fn from_nsstring(s: Id) -> String {
+    let mut out = String::new();
+    if s.is_null() { return out; }
+    let p = m0(s, "UTF8String\0") as *const u8;
+    if p.is_null() { return out; }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let b = unsafe { *p.add(i) };
+        if b == 0 || i > 8000 { break; }
+        bytes.push(b);
+        i += 1;
+    }
+    out.push_str(&String::from_utf8_lossy(&bytes));
+    out
+}

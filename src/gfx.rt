@@ -1,0 +1,963 @@
+//! Draws one frame with Metal.
+
+use crate::horde::{DRAWN_BYTES, SLICE};
+use std::sync::Mutex;
+use crate::math::*;
+use crate::mesh::*;
+use crate::objc::*;
+use crate::plates::{AROUND, Shapes};
+use crate::sim::*;
+use crate::text::*;
+use crate::water::{SIDE_CELLS, WATER_CELL};
+use crate::world::HOLE_HEIGHT;
+
+const SOURCE: &str = include_str!("shaders.metal");
+
+const RGBA16F: usize = 115;
+const BGRA8: usize = 80;
+const RGBA8: usize = 70;
+const R8: usize = 10;
+const DEPTH: usize = 252;
+const SHARED: usize = 0;
+const PRIVATE: usize = 2;
+const MEMORYLESS: usize = 3;
+const TRIANGLES: usize = 3;
+const STRIP: usize = 4;
+
+const SHADOW_SIDE: usize = 4096;
+const FRAMES: usize = 3;
+const FRAME_BYTES: usize = 16 << 20;
+const BLOOM: usize = 6;
+const LIGHT_SIDE: usize = 48;
+const LIGHT_CELL: f32 = 3.0;
+/// The lights that one cell can hold. The shader has the same number.
+const CELL_LIGHTS: usize = 16;
+
+/// The stones: four rocks, the standing stone, ribs, a skull, and five shapes of broken pieces.
+const STONES: usize = 12;
+
+pub struct Camera { pub eye: V3, pub fwd: V3, pub right: V3, pub up: V3, pub fov: f32 }
+
+/// One instance of a model, as the shaders read it.
+type Inst = [f32; 12];
+
+struct Buckets { lists: Vec<Vec<Inst>> }
+
+impl Buckets {
+    fn new(n: usize) -> Buckets {
+        let mut lists: Vec<Vec<Inst>> = Vec::new();
+        for _ in 0..n { lists.push(Vec::new()); }
+        Buckets { lists }
+    }
+    fn clear(&mut self) { for l in self.lists.iter_mut() { l.clear(); } }
+}
+
+struct Targets { color: Id, scene: Id, depth_ms: Id, depth: Id, shafts: Id, shafts2: Id, bloom: Vec<Id>, w: usize, h: usize }
+
+struct Pipelines {
+    creature: Id, dying: Id, hero: Id, hidden: Id, rock: Id, gem: Id, ground: Id, slab: Id, slab_shadow: Id, grass: Id, sky: Id,
+    beam: Id, part: Id, ember: Id,
+    far: Id, dot: Id, water: Id,
+    creature_shadow: Id, hero_shadow: Id, rock_shadow: Id,
+    flood: Id, shafts: Id, blur: Id, down: Id, up: Id, last: Id, quad: Id,
+}
+
+pub struct Gfx {
+    pub device: Id, queue: Id, pipes: Pipelines, targets: Targets,
+    vertices: Id, indices: Id, noise: Id, font_texture: Id, shadow: Id,
+    test_write: Id, test_only: Id, test_hidden: Id, shadow_test: Id,
+    creatures: [Range; 12], hero: Range, rocks: [Range; STONES], gem: Range, sword: Range, far: Range, far_light: Range,
+    /// Which plate of the broken ground each place is on.
+    tiles: Id,
+    shapes: Shapes,
+    /// The plates that are drawn, from near to far, and those that throw a shadow: place, number, and distance from the eye.
+    slabs: [Vec<[f32; 4]>; 5],
+    /// For each of those lists, the triangles of one plate: where they start, and how many corners they have.
+    slab_parts: Vec<(usize, usize)>, slab_indices: Id,
+    frames: [Id; FRAMES], busy: [Id; FRAMES], turn: usize, used: usize,
+    alive: Buckets, dead: Buckets, cast: Buckets, stones: Buckets, stones_cast: Buckets,
+    lights: Vec<f32>, cells: Vec<u8>, scratch: Vec<f32>,
+    /// How far away the finer models are used. 1 is as far as they should be.
+    pub detail: f32,
+    pub scale: f32, pub gpu_ms: f64, pub last_ms: f64, pub skip: u32, pub triangles: usize, pub seen: usize,
+}
+
+fn fail(what: &str, error: Id) -> ! {
+    eprintln!("RATTLED: {}: {}", what, from_nsstring(if error.is_null() { null() } else { m0(error, "localizedDescription\0") }));
+    std::process::exit(1)
+}
+
+fn pipeline(device: Id, library: Id, vs: &str, fs: &str, color: usize, depth: bool, samples: usize, blend: usize) -> Id {
+    let d = m0(class("MTLRenderPipelineDescriptor\0"), "new\0");
+    m1(d, "setVertexFunction:\0", m1(library, "newFunctionWithName:\0", text(vs)));
+    if fs.len() > 0 { m1(d, "setFragmentFunction:\0", m1(library, "newFunctionWithName:\0", text(fs))); }
+    if color != 0 {
+        let c = mu(m0(d, "colorAttachments\0"), "objectAtIndexedSubscript:\0", 0);
+        mu(c, "setPixelFormat:\0", color);
+        if blend > 0 {
+            // 1 adds. 2 also hides what is behind, by the alpha.
+            mb(c, "setBlendingEnabled:\0", true);
+            let behind = if blend == 1 { 1 } else { 5 };
+            mu(c, "setSourceRGBBlendFactor:\0", 1);
+            mu(c, "setSourceAlphaBlendFactor:\0", 1);
+            mu(c, "setDestinationRGBBlendFactor:\0", behind);
+            mu(c, "setDestinationAlphaBlendFactor:\0", behind);
+        }
+    }
+    if depth { mu(d, "setDepthAttachmentPixelFormat:\0", DEPTH); }
+    mu(d, "setRasterSampleCount:\0", samples);
+    let mut error: Id = null();
+    let p = m2(device, "newRenderPipelineStateWithDescriptor:error:\0", d, &mut error as *mut Id as Id);
+    if p.is_null() { fail(vs, error); }
+    p
+}
+
+fn texture(device: Id, format: usize, w: usize, h: usize, mips: usize, samples: usize, storage: usize, usage: usize) -> Id {
+    let d = m0(class("MTLTextureDescriptor\0"), "new\0");
+    mu(d, "setTextureType:\0", if samples > 1 { 4 } else { 2 });
+    mu(d, "setPixelFormat:\0", format);
+    mu(d, "setWidth:\0", w.max(1));
+    mu(d, "setHeight:\0", h.max(1));
+    mu(d, "setMipmapLevelCount:\0", mips);
+    mu(d, "setSampleCount:\0", samples);
+    mu(d, "setStorageMode:\0", storage);
+    mu(d, "setUsage:\0", usage);
+    let t = m1(device, "newTextureWithDescriptor:\0", d);
+    m0(d, "release\0");
+    if t.is_null() { fail("no texture", null()); }
+    t
+}
+
+fn depth_test(device: Id, compare: usize, write: bool) -> Id {
+    let d = m0(class("MTLDepthStencilDescriptor\0"), "new\0");
+    mu(d, "setDepthCompareFunction:\0", compare);
+    mb(d, "setDepthWriteEnabled:\0", write);
+    m1(device, "newDepthStencilStateWithDescriptor:\0", d)
+}
+
+fn buffer_of<T>(device: Id, data: &[T], bytes: usize) -> Id {
+    miuu(device, "newBufferWithBytes:length:options:\0", data.as_ptr() as Id, bytes, 0)
+}
+
+/// How finely each list of plates is drawn: points on a ring, rings on the top, rings below, and how many rings are left out.
+/// The lists are near, middle, far, those in the shadow map, and very far.
+const SLAB_RINGS: [(usize, usize, usize, usize); 5] = [(AROUND, 4, 10, 0), (AROUND / 4, 2, 5, 0), (AROUND / 4, 1, 3, 0), (AROUND, 4, 10, 4), (AROUND / 8, 1, 1, 0)];
+/// The side of a group of 4 x 4 plates.
+const GROUP_SIDE: f32 = PLATE_SPAN / 4.0;
+
+/// The triangles of a plate. Neighbours share their points, because each point is costly to find.
+/// The edge has two rings in the same place, one for the top and one for the side.
+fn slab_triangles(out: &mut Vec<u32>, around: u32, top: u32, body: u32, first: u32) {
+    for ring in first..top + body {
+        let row = if ring >= top { ring + 1 } else { ring };
+        for column in 0..around {
+            let next = (column + 1) % around;
+            let (a, b, c, d) = (row * around + column, (row + 1) * around + column, row * around + next, (row + 1) * around + next);
+            for k in [a, b, c, c, b, d] { out.push(k); }
+        }
+    }
+}
+
+/// A pass that draws into `color`. `load` is 0 to ignore what was there and 1 to keep it.
+fn pass(color: Id, load: usize) -> Id {
+    let p = m0(class("MTLRenderPassDescriptor\0"), "renderPassDescriptor\0");
+    let c = mu(m0(p, "colorAttachments\0"), "objectAtIndexedSubscript:\0", 0);
+    m1(c, "setTexture:\0", color);
+    mu(c, "setLoadAction:\0", load);
+    mu(c, "setStoreAction:\0", 1);
+    p
+}
+
+fn set_texture(e: Id, t: Id, slot: usize) { miu(e, "setFragmentTexture:atIndex:\0", t, slot); }
+fn width(t: Id) -> usize { gu(t, "width\0") }
+fn height(t: Id) -> usize { gu(t, "height\0") }
+
+impl Targets {
+    fn new(device: Id, w: usize, h: usize) -> Targets {
+        let mut bloom: Vec<Id> = Vec::new();
+        let (mut bw, mut bh) = (w / 2, h / 2);
+        for _ in 0..BLOOM {
+            bloom.push(texture(device, RGBA16F, bw, bh, 1, 1, PRIVATE, 5));
+            bw /= 2; bh /= 2;
+        }
+        Targets {
+            color: texture(device, RGBA16F, w, h, 1, 4, MEMORYLESS, 4),
+            scene: texture(device, RGBA16F, w, h, 1, 1, PRIVATE, 5),
+            depth_ms: texture(device, DEPTH, w, h, 1, 4, MEMORYLESS, 4),
+            depth: texture(device, DEPTH, w, h, 1, 1, PRIVATE, 5),
+            shafts: texture(device, RGBA16F, w / 2, h / 2, 1, 1, PRIVATE, 5),
+            shafts2: texture(device, RGBA16F, w / 2, h / 2, 1, 1, PRIVATE, 5),
+            bloom, w, h,
+        }
+    }
+    fn free(&self) {
+        for t in [self.color, self.scene, self.depth_ms, self.depth, self.shafts, self.shafts2] { m0(t, "release\0"); }
+        for t in self.bloom.iter() { m0(*t, "release\0"); }
+    }
+}
+
+/// Where sword `k` of `n` is, or was when the ring stood `back` radians earlier. `out` is a place along the sword.
+fn blade_at(s: &Sim, hero: V3, k: usize, n: usize, r: f32, back: f32, out: f32) -> V3 {
+    let q = s.blade_angle + k as f32 / n as f32 * TAU - back;
+    v3(hero.x + q.sin() * (r + out), hero.y + 0.95 + 0.18 * (q * 3.0).sin(), hero.z + q.cos() * (r + out))
+}
+
+impl Gfx {
+    pub fn new(device: Id, font: &Font) -> Gfx {
+        let queue = m0(device, "newCommandQueue\0");
+        let mut error: Id = null();
+        let library = m3(device, "newLibraryWithSource:options:error:\0", text(SOURCE), null(), &mut error as *mut Id as Id);
+        if library.is_null() { fail("the shaders do not compile", error); }
+        let scene = |vs: &str, fs: &str, blend: usize| pipeline(device, library, vs, fs, RGBA16F, true, 4, blend);
+        let cast = |vs: &str| pipeline(device, library, vs, "", 0, true, 1, 0);
+        let flat = |fs: &str, blend: usize| pipeline(device, library, "full_v", fs, RGBA16F, false, 1, blend);
+        let pipes = Pipelines {
+            creature: scene("creature_v", "creature_f", 0), dying: scene("creature_v", "dying_f", 0),
+            hero: scene("hero_v", "hero_f", 0), hidden: scene("hero_v", "hero_hidden_f", 1), rock: scene("rock_v", "rock_f", 0), gem: scene("gem_v", "gem_f", 0),
+            ground: scene("ground_v", "ground_f", 0), slab: scene("slab_v", "ground_f", 0), slab_shadow: cast("slab_shadow_v"), grass: scene("grass_v", "grass_f", 0), sky: scene("full_v", "sky_f", 0),
+            beam: scene("beam_v", "beam_f", 2), part: scene("part_v", "part_f", 2), ember: scene("ember_v", "part_f", 2),
+            far: scene("far_v", "far_f", 0), dot: scene("dot_v", "dot_f", 0), water: scene("water_v", "water_f", 2), flood: scene("water_v", "flood_f", 0),
+            creature_shadow: cast("creature_shadow_v"), hero_shadow: cast("hero_shadow_v"), rock_shadow: cast("rock_shadow_v"),
+            shafts: flat("shafts_f", 0), blur: flat("blur_f", 0), down: flat("down_f", 0), up: flat("up_f", 1),
+            last: pipeline(device, library, "full_v", "final_f", BGRA8, false, 1, 0),
+            quad: pipeline(device, library, "quad_v", "quad_f", BGRA8, false, 1, 2),
+        };
+
+        let mut pool = Pool::new();
+        let none = Range { first: 0, count: 0, base: 0 };
+        let mut creatures = [none; 12];
+        for kind in 0..4 { for detail in 0..3 { creatures[kind * 3 + detail] = pool.creature(kind, detail); } }
+        let hero = pool.hero();
+        let rocks = [
+            pool.rock(11, v3(1.0, 0.75, 0.9), 15), pool.rock(12, v3(0.85, 1.15, 0.8), 17),
+            pool.rock(13, v3(1.2, 0.55, 0.85), 13), pool.rock(14, v3(0.7, 1.5, 0.75), 16),
+            pool.monolith(), pool.bones(), pool.skull(),
+            pool.shard(51, SHARDS[0]), pool.shard(52, SHARDS[1]), pool.shard(53, SHARDS[2]), pool.shard(54, SHARDS[3]), pool.shard(55, SHARDS[4]),
+        ];
+        let far = pool.far_creature();
+        let far_light = pool.far_light_creature();
+        let gem = pool.gem();
+        let sword = pool.sword();
+        let tiles = buffer_of(device, &plates().tiles, plates().tiles.len() * 2);
+        let vertices = buffer_of(device, &pool.v, pool.v.len() * 4);
+        let indices = buffer_of(device, &pool.i, pool.i.len() * 4);
+        let mut slab_corners: Vec<u32> = Vec::new();
+        let mut slab_parts: Vec<(usize, usize)> = Vec::new();
+        for (around, top, body, first) in SLAB_RINGS {
+            let start = slab_corners.len();
+            slab_triangles(&mut slab_corners, around as u32, top as u32, body as u32, first as u32);
+            slab_parts.push((start, slab_corners.len() - start));
+        }
+        let slab_indices = buffer_of(device, &slab_corners, slab_corners.len() * 4);
+
+        let n = 512;
+        let noise = texture(device, RGBA8, n, n, 10, 1, SHARED, 1);
+        upload(noise, n, n, &noise_texture(n), n * 4);
+        let font_texture = texture(device, R8, SIDE_PIXELS, SIDE_PIXELS, 6, 1, SHARED, 1);
+        upload(font_texture, SIDE_PIXELS, SIDE_PIXELS, &font.pixels, SIDE_PIXELS);
+        let commands = m0(queue, "commandBuffer\0");
+        let e = m0(commands, "blitCommandEncoder\0");
+        m1(e, "generateMipmapsForTexture:\0", noise);
+        m1(e, "generateMipmapsForTexture:\0", font_texture);
+        m0(e, "endEncoding\0");
+        m0(commands, "commit\0");
+
+        let mut frames = [null(); FRAMES];
+        for k in 0..FRAMES { frames[k] = muu(device, "newBufferWithLength:options:\0", FRAME_BYTES, 0); }
+        Gfx {
+            device, queue, pipes, targets: Targets::new(device, 64, 64),
+            vertices, indices, noise, font_texture,
+            shadow: texture(device, DEPTH, SHADOW_SIDE, SHADOW_SIDE, 1, 1, PRIVATE, 5),
+            // The depth is 1 near the camera and 0 far away, so nearer is greater.
+            test_write: depth_test(device, 6, true), test_only: depth_test(device, 6, false), test_hidden: depth_test(device, 1, false), shadow_test: depth_test(device, 1, true),
+            creatures, hero, rocks, gem, sword, far, far_light, tiles, shapes: Shapes::new(), slabs: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()], slab_parts, slab_indices, frames, busy: [null(); FRAMES], turn: 0, used: 0,
+            alive: Buckets::new(12), dead: Buckets::new(12), cast: Buckets::new(12), stones: Buckets::new(STONES), stones_cast: Buckets::new(STONES),
+            lights: Vec::new(), cells: vec![255; LIGHT_SIDE * LIGHT_SIDE * CELL_LIGHTS], scratch: Vec::new(),
+            detail: 1.0, scale: 0.8, gpu_ms: 0.0, last_ms: 0.0, skip: 0, triangles: 0, seen: 0,
+        }
+    }
+
+    /// Copies `data` where this frame's commands can read it, and gives its offset.
+    fn put_bytes(&mut self, data: *const u8, bytes: usize) -> usize {
+        let at = self.used;
+        if at + bytes > FRAME_BYTES { return 0; }
+        self.used = (at + bytes + 255) & !255usize;
+        let to = m0(self.frames[self.turn], "contents\0") as *mut u8;
+        unsafe { std::ptr::copy_nonoverlapping(data, to.add(at), bytes); }
+        at
+    }
+    fn put(&mut self, data: &[f32]) -> usize { self.put_bytes(data.as_ptr() as *const u8, data.len() * 4) }
+
+    fn model(&mut self, e: Id, r: Range, list: &[Inst]) {
+        if list.is_empty() || r.count == 0 { return; }
+        let at = self.put_bytes(list.as_ptr() as *const u8, list.len() * 48);
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", self.frames[self.turn], at, 2);
+        draw_indexed(e, r.count, self.indices, r.first * 4, list.len(), r.base, 0);
+        self.triangles += r.count / 3 * list.len();
+    }
+
+    #[inline(never)]
+    fn sort_models(&mut self, s: &Sim, cam: &Camera, aspect: f32, middle: V3) {
+        self.alive.clear(); self.dead.clear(); self.cast.clear(); self.stones.clear(); self.stones_cast.clear();
+        let ty = (cam.fov * 0.5).tan();
+        let tx = ty * aspect;
+        // Allow for the radius beside a slanted plane.
+        let (ky, kx) = ((1.0 + ty * ty).sqrt(), (1.0 + tx * tx).sqrt());
+        self.seen = 0;
+        let curve = s.curve();
+        let near_reach = 64.0 * s.view.min(1.8);
+        let from_eye = |p: V3| bent(p, s.hero.x, s.hero.z, curve).sub(cam.eye);
+        for e in s.enemies.iter() {
+            let d = from_eye(v3(e.x, e.y + e.hop + 0.5 * e.scale, e.z));
+            let z = d.dot(cam.fwd);
+            let r = 2.0 * e.scale;
+            let near = (e.x - middle.x).abs() < near_reach && (e.z - middle.z).abs() < near_reach;
+            let size = z / e.scale / self.detail;
+            let detail = if size < 13.0 { 0 } else if size < 32.0 { 1 } else { 2 };
+            let shown = z > -r && d.dot(cam.right).abs() < z * tx + r * kx && d.dot(cam.up).abs() < z * ty + r * ky;
+            if !shown && !near { continue; }
+            // In the water each one turns about an axis of its own. Both sines are zero when it is back on its feet.
+            let (yaw, roll) = if e.tumble == 0.0 { (e.yaw, 0.0) } else {
+                let own = e.seed * 7.3;
+                (e.yaw + (e.tumble * 0.5).sin() * 5.0 * (own - own.floor() - 0.5), (e.tumble * 0.5).sin() * 3.6 * (e.seed - 0.5))
+            };
+            let i: Inst = [e.x, e.y + e.hop, e.z, yaw, e.scale, e.phase, (e.flash * [1.0, 1.0, 0.5, 0.16][e.kind]).min(0.98) + e.marks(), 0.0, e.tumble - 1.05 * e.climb, roll, e.seed, e.kind as f32];
+            if shown { self.alive.lists[e.kind * 3 + detail].push(i); self.seen += 1; }
+            if near && z > -30.0 * s.view { self.cast.lists[e.kind * 3 + if size < 11.0 { 1 } else { 2 }].push(i); }
+        }
+        for c in s.corpses.iter() {
+            let d = from_eye(c.p);
+            let z = d.dot(cam.fwd);
+            let r = 2.0 * c.scale;
+            // Large bodies may not fly into the camera.
+            if c.kind >= 2 && d.dot(d) < 7.0 * c.scale * c.scale { continue; }
+            if z < -r || d.dot(cam.right).abs() > z * tx + r * kx || d.dot(cam.up).abs() > z * ty + r * ky { continue; }
+            let gone = ((c.age - (c.life - 0.9)) / 0.9).max(0.0);
+            let i: Inst = [c.p.x, c.p.y, c.p.z, c.yaw, c.scale, c.phase, c.marks, gone.max(0.0001), c.pitch, c.roll, c.seed, c.kind as f32];
+            let size = z / c.scale / self.detail;
+            let detail = if size < 13.0 { 0 } else if size < 32.0 { 1 } else { 2 };
+            if gone > 0.0 { self.dead.lists[c.kind * 3 + detail].push(i); } else { self.alive.lists[c.kind * 3 + detail].push(i); }
+            self.cast.lists[c.kind * 3 + if size < 11.0 { 1 } else { 2 }].push(i);
+        }
+        for q in s.decor.iter() {
+            let y = ground(q.x, q.z) - if q.kind >= 5 { 0.5 } else { 0.18 * q.scale };
+            let d = from_eye(v3(q.x, y, q.z));
+            let z = d.dot(cam.fwd);
+            let r = q.scale * [1.6, 1.6, 1.6, 1.8, 5.5, 38.0, 9.0][q.kind];
+            let what = if q.kind == 4 { -1.0 } else if q.kind >= 5 { 1.0 } else { 0.0 };
+            let i: Inst = [q.x, y, q.z, q.yaw, q.scale, 0.0, 0.0, 0.0, q.pitch, q.roll, q.seed, what];
+            if z > -r && d.dot(cam.right).abs() < z * tx + r * kx && d.dot(cam.up).abs() < z * ty + r * ky {
+                if !(q.radius <= 0.0 && q.kind < 4 && z > 70.0 * s.view) { self.stones.lists[q.kind].push(i); }
+            }
+            if (q.x - middle.x).abs() < near_reach + 11.0 && (q.z - middle.z).abs() < near_reach + 11.0 { self.stones_cast.lists[q.kind].push(i); }
+        }
+        for c in s.debris.chunks.iter() {
+            let d = from_eye(c.p);
+            let z = d.dot(cam.fwd);
+            let r = c.scale * 2.2;
+            let (yaw, pitch, roll) = c.angles();
+            let i: Inst = [c.p.x, c.p.y, c.p.z, yaw, c.scale, 0.0, 0.0, c.heat, pitch, roll, c.seed, c.what];
+            if z > -r && d.dot(cam.right).abs() < z * tx + r * kx && d.dot(cam.up).abs() < z * ty + r * ky { self.stones.lists[7 + c.shape].push(i); }
+            if (c.p.x - middle.x).abs() < near_reach + 11.0 && (c.p.z - middle.z).abs() < near_reach + 11.0 { self.stones_cast.lists[7 + c.shape].push(i); }
+        }
+        for (k, m) in s.world.meteors.iter().enumerate() {
+            let i: Inst = [m.p.x, m.p.y, m.p.z, m.turn, m.size, 0.0, 0.0, 1.0, m.turn * 0.7, m.seed * 6.0, m.seed, 0.0];
+            self.stones.lists[k % 3].push(i);
+        }
+    }
+
+    fn light(&mut self, p: V3, radius: f32, color: V3, ox: f32, oz: f32) {
+        let k = self.lights.len() / 8;
+        if k >= 250 { return; }
+        for v in [p.x, p.y, p.z, radius, color.x, color.y, color.z, 0.0] { self.lights.push(v); }
+        let last = (LIGHT_SIDE - 1) as f32;
+        let ax = (p.x - radius - ox) / LIGHT_CELL; let bx = (p.x + radius - ox) / LIGHT_CELL;
+        let az = (p.z - radius - oz) / LIGHT_CELL; let bz = (p.z + radius - oz) / LIGHT_CELL;
+        if bx < 0.0 || bz < 0.0 || ax > last || az > last { return; }
+        for z in az.max(0.0) as usize..bz.min(last) as usize + 1 {
+            for x in ax.max(0.0) as usize..bx.min(last) as usize + 1 {
+                let c = (z * LIGHT_SIDE + x) * CELL_LIGHTS;
+                for j in 0..CELL_LIGHTS { if self.cells[c + j] == 255 { self.cells[c + j] = k as u8; break; } }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn find_lights(&mut self, s: &Sim, hero: V3, ox: f32, oz: f32) {
+        self.lights.clear();
+        for c in self.cells.iter_mut() { *c = 255; }
+        self.light(hero.add(v3(0.0, 1.9, 0.0)), 9.0, v3(3.0, 9.0, 13.0), ox, oz);
+        for o in s.orbs.iter() { self.light(o.p, 8.0, v3(5.0, 19.0, 28.0), ox, oz); }
+        for k in s.strikes.iter() {
+            let t = 1.0 - k.wait / k.total;
+            let p = v3(k.x, ground(k.x, k.z) + 1.0, k.z);
+            self.light(p, k.radius * 2.0, if k.hostile { v3(28.0, 4.0, 1.0) } else { v3(18.0, 11.0, 4.0) }.mul(t), ox, oz);
+        }
+        for f in s.flashes.iter() {
+            let t = 1.0 - f.age / f.life;
+            self.light(f.p, f.radius, f.color.mul(t * t), ox, oz);
+        }
+        let (n, r) = s.blades();
+        for k in 0..n {
+            let a = s.blade_angle + k as f32 / n as f32 * TAU;
+            self.light(v3(hero.x + a.sin() * r, hero.y + 1.0, hero.z + a.cos() * r), 4.5, v3(1.6, 6.0, 9.0), ox, oz);
+        }
+        for m in s.world.meteors.iter() {
+            if m.p.y < 40.0 { self.light(m.p, 10.0 + m.size * 7.0, v3(60.0, 17.0, 3.0).mul(m.size.sqrt()), ox, oz); }
+        }
+        for e in s.enemies.iter() {
+            if e.kind == 3 { self.light(v3(e.x, e.y + 4.0, e.z), 15.0, v3(34.0, 7.0, 1.5), ox, oz); }
+        }
+    }
+
+    fn beam(out: &mut Vec<f32>, a: V3, b: V3, width: f32, color: V3, alpha: f32) {
+        for v in [a.x, a.y, a.z, width, b.x, b.y, b.z, 0.0, color.x, color.y, color.z, alpha] { out.push(v); }
+    }
+
+    /// A piece of a long line. Its ends are cut straight, because the next piece starts there.
+    fn piece(out: &mut Vec<f32>, a: V3, b: V3, width: f32, color: V3, alpha: f32) {
+        for v in [a.x, a.y, a.z, width, b.x, b.y, b.z, 1.0, color.x, color.y, color.z, alpha] { out.push(v); }
+    }
+
+    #[inline(never)]
+    fn find_beams(&self, s: &Sim, hero: V3, out: &mut Vec<f32>) {
+        out.clear();
+        for b in s.bolts.iter() {
+            let fade = (1.0 - b.age / b.life).max(0.0);
+            if b.bend <= 0.0 {
+                Gfx::beam(out, b.a, b.b, b.width * (0.4 + 0.6 * fade), b.color, fade * 2.4);
+                Gfx::beam(out, b.a, b.b, b.width * 3.4 * fade, b.color, fade * 0.5);
+                continue;
+            }
+            // Lightning takes a new path a few times during its life.
+            let mut rng = Rng::new(b.seed as u64 * 31 + (b.age * 22.0) as u64 + 1);
+            let along = b.b.sub(b.a);
+            let l = along.len();
+            let n = ((l * 1.1) as usize).clamp(4, 14);
+            let mut from = b.a;
+            for k in 1..n + 1 {
+                let t = k as f32 / n as f32;
+                let bow = (t * PI).sin();
+                let j = if k == n { v3(0.0, 0.0, 0.0) } else { rng.dir().mul(b.bend * 0.55 * bow.max(0.25)) };
+                let to = b.a.add(along.mul(t)).add(j).add(v3(0.0, bow * b.bend * 0.6, 0.0));
+                Gfx::beam(out, from, to, b.width * (0.35 + 0.65 * fade), b.color, fade * 1.9);
+                if k < n && rng.f() < 0.35 {
+                    let d = rng.dir().add(along.mul(0.6 / l)).mul(rng.range(0.5, 1.7));
+                    Gfx::beam(out, to, to.add(d), b.width * 0.5 * fade, b.color, fade * 1.0);
+                }
+                from = to;
+            }
+        }
+        // Each blade leaves an arc of light.
+        let (n, r) = s.blades();
+        // Many blades have short arcs, or they would close into a ring.
+        let long = 1.05 * (8.0 / n.max(1) as f32).min(1.0);
+        for k in 0..n {
+            let at = |back: f32, out: f32| blade_at(s, hero, k, n, r, back, out);
+            for j in 0..14 {
+                let t = j as f32 / 14.0;
+                let q = 1.0 - t;
+                // The tip draws a bright line, and the rest of the blade a faint one.
+                for (o, strength) in [(0.92f32, 1.0f32), (0.55, 0.35), (0.20, 0.18)] {
+                    Gfx::piece(out, at(t * long, o), at((t + 0.0714) * long, o), 0.20 * q + 0.02, v3(0.15, 0.60, 1.0), q * q * strength);
+                }
+            }
+        }
+    }
+
+    fn part(out: &mut Vec<f32>, p: V3, size: f32, v: V3, kind: f32, color: V3, alpha: f32) {
+        for x in [p.x, p.y, p.z, size, v.x, v.y, v.z, kind, color.x, color.y, color.z, alpha] { out.push(x); }
+    }
+
+    #[inline(never)]
+    fn find_particles(&self, s: &Sim, hero: V3, out: &mut Vec<f32>) {
+        out.clear();
+        // Smoke goes first, because it hides what is behind it.
+        for round in 0..2 {
+            for q in s.particles.iter() {
+                if (q.kind == 1) != (round == 0) { continue; }
+                let t = q.age / q.life;
+                let fade = if q.kind == 1 { (1.0 - t) * (t * 9.0).min(1.0) } else { 1.0 - t * t };
+                let v = if q.kind == 1 { v3(q.life * 7.0 + q.age * (q.life - 1.2), 0.0, 0.0) } else { q.v };
+                Gfx::part(out, q.p, q.size, v, q.kind as f32, q.color, q.alpha * fade);
+            }
+        }
+        let still = v3(0.0, 0.0, 0.0);
+        for o in s.orbs.iter() {
+            Gfx::part(out, o.p, 1.15, still, 2.0, v3(0.20, 0.72, 1.0), 2.2);
+            Gfx::part(out, o.p, 0.42, still, 2.0, v3(1.0, 1.0, 1.0), 3.0);
+        }
+        for k in s.strikes.iter() {
+            let t = 1.0 - k.wait / k.total;
+            let p = v3(k.x, ground(k.x, k.z) + 0.1, k.z);
+            let c = if k.hostile { v3(1.0, 0.10, 0.03) } else { v3(1.0, 0.70, 0.30) };
+            Gfx::part(out, p, k.radius * 1.15, still, 3.0, c, 0.5 + 2.2 * t);
+        }
+        Gfx::part(out, hero.add(v3(0.0, 0.1, 0.0)), 2.2, still, 3.0, v3(0.15, 0.55, 0.9), 0.9);
+        for m in s.world.meteors.iter() {
+            Gfx::part(out, m.p, m.size * 3.6, still, 2.0, v3(1.0, 0.30, 0.06), 1.5);
+            // A tail of fire.
+            for k in 0..22 {
+                let t = k as f32 / 21.0;
+                Gfx::part(out, m.p.sub(m.v.norm().mul(m.size * (0.4 + 9.0 * t))), m.size * (1.9 - 1.3 * t), still, 2.0, v3(1.0, 0.66 - 0.44 * t, 0.26 - 0.22 * t), 0.85 * (1.0 - t) + 0.06);
+            }
+        }
+        for e in s.enemies.iter() {
+            if e.kind == 3 { Gfx::part(out, v3(e.x, e.y, e.z), 9.0, still, 3.0, v3(1.0, 0.16, 0.03), 0.9); }
+        }
+    }
+
+    /// Draws the frame. `out` is the texture to draw into, and `drawable` is null for a picture that is only saved.
+    #[inline(never)]
+    pub fn frame(&mut self, s: &Sim, cam: &Camera, ui: &Ui, out: Id, drawable: Id, clock: f32, slow: f32, dying: f32) {
+        let (sw, sh) = (width(out), height(out));
+        let w = ((sw as f32 * self.scale) as usize / 4 * 4).max(64);
+        let h = ((sh as f32 * self.scale) as usize / 4 * 4).max(64);
+        if w != self.targets.w || h != self.targets.h {
+            for k in 0..FRAMES { self.wait(k); }
+            self.targets.free();
+            self.targets = Targets::new(self.device, w, h);
+        }
+        self.wait(self.turn);
+        self.used = 0;
+        self.triangles = 0;
+
+        let aspect = sw as f32 / sh as f32;
+        let view = M4::look(cam.eye, cam.fwd, cam.up);
+        let vp = M4::perspective(cam.fov, aspect, 0.1).mul(&view);
+        let hero = s.hero_place();
+        let look = &s.world.look;
+        let sun = v3(look[4], look[5], look[6]).norm();
+        let grown = s.view;
+        // The shadow map covers what the camera sees near the hero. It moves by whole texels, so that edges don't crawl.
+        let ahead = v3(cam.fwd.x, 0.0, cam.fwd.z).norm();
+        let middle = hero.add(ahead.mul(26.0));
+        // With a farther camera the shadows reach farther, and get a little softer.
+        let reach = grown.min(1.8);
+        let (half_w, half_h) = (66.0 * reach, (14.0 + 65.0 * sun.y) * reach);
+        let mut light_view = M4::look(middle.add(sun.mul(130.0 * reach)), sun.mul(-1.0), v3(0.0, 1.0, 0.0));
+        let (tx, ty) = (half_w * 2.0 / SHADOW_SIDE as f32, half_h * 2.0 / SHADOW_SIDE as f32);
+        light_view.m[12] = (light_view.m[12] / tx).floor() * tx;
+        light_view.m[13] = (light_view.m[13] / ty).floor() * ty;
+        let shadow = M4::ortho(half_w, half_h, 10.0 * reach, 250.0 * reach).mul(&light_view);
+
+        let half = LIGHT_SIDE as f32 * LIGHT_CELL * 0.5;
+        let ox = ((hero.x + ahead.x * 22.0 - half) / LIGHT_CELL).floor() * LIGHT_CELL;
+        let oz = ((hero.z + ahead.z * 22.0 - half) / LIGHT_CELL).floor() * LIGHT_CELL;
+        self.find_lights(s, hero, ox, oz);
+        self.sort_models(s, cam, aspect, middle);
+
+        let mut f: Vec<f32> = Vec::with_capacity(2300);
+        f.extend_from_slice(&vp.m);
+        f.extend_from_slice(&vp.inverse().m);
+        f.extend_from_slice(&shadow.m);
+        let ty = (cam.fov * 0.5).tan();
+        for v in [
+            cam.eye.x, cam.eye.y, cam.eye.z, clock,
+            sun.x, sun.y, sun.z, look[3],
+            hero.x, hero.y, hero.z, s.hero.hurt,
+            w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32,
+            ox, oz, LIGHT_CELL, LIGHT_SIDE as f32,
+            s.white, slow, dying, look[43],
+            cam.right.x, cam.right.y, cam.right.z, ty * aspect,
+            cam.up.x, cam.up.y, cam.up.z, ty,
+            cam.fwd.x, cam.fwd.y, cam.fwd.z, 0.0,
+        ] { f.push(v); }
+        for k in s.waves.iter() {
+            let fade = 1.0 - k.r / k.max;
+            f.push(k.x); f.push(k.z); f.push(k.r); f.push(if k.on { k.strength * fade.max(0.0).sqrt() } else { 0.0 });
+        }
+        f.extend_from_slice(&look[0..48]);
+        let (field, water) = (&s.world.field, &s.water);
+        let swarm = match &s.horde { Some(h) => h.radius, None => 0.0 };
+        for v in [
+            s.hero.x, s.hero.z, s.curve(), s.world.broken,
+            field.hole.0, field.hole.1, field.hole.2, s.world.rift,
+            field.surge.x, field.surge.z, field.surge.at, field.surge.height,
+            field.sea, look[19] / grown.powf(1.9), (swarm * 1.2).max(900.0), HOLE_HEIGHT,
+            water.ox, water.oz, WATER_CELL, if water.on { SIDE_CELLS as f32 } else { 0.0 },
+            s.world.air.x, s.world.air.y, s.world.air.z, s.thunder,
+            grown, field.surge.from.0, field.surge.from.1, 0.0,
+        ] { f.push(v); }
+        let ground_plates = plates();
+        for (p, middle) in ground_plates.site.iter().zip(self.shapes.middle.iter()) { f.push(p[0]); f.push(p[1]); f.push(middle.0); f.push(middle.1); }
+        for p in ground_plates.now.iter() { f.extend_from_slice(p); }
+        let frame_at = self.put(&f);
+        let broken = ground_plates.on;
+        let mut outline_at = 0;
+        if broken {
+            self.find_slabs(s, cam, aspect, middle, (swarm * 1.2).max(900.0) + 60.0 * grown);
+            self.shapes.update();
+            outline_at = self.put_bytes(self.shapes.outline.as_ptr() as *const u8, self.shapes.outline.len() * 4);
+        }
+        let nothing = [[0.0f32; 4]; 4];
+        let water_at = if water.on { self.put_bytes(water.out.as_ptr() as *const u8, water.out.len() * 16) } else { self.put_bytes(nothing.as_ptr() as *const u8, 64) };
+        let lights = std::mem::take(&mut self.lights);
+        let light_at = self.put(&lights);
+        self.lights = lights;
+        let cells = std::mem::take(&mut self.cells);
+        let cell_at = self.put_bytes(cells.as_ptr(), cells.len());
+        self.cells = cells;
+
+        let commands = m0(self.queue, "commandBuffer\0");
+        m0(commands, "retain\0");
+        self.busy[self.turn] = commands;
+        let here = self.frames[self.turn];
+
+        // The shadow map.
+        let p = m0(class("MTLRenderPassDescriptor\0"), "renderPassDescriptor\0");
+        let d = m0(p, "depthAttachment\0");
+        m1(d, "setTexture:\0", self.shadow);
+        mu(d, "setLoadAction:\0", 2);
+        mu(d, "setStoreAction:\0", 1);
+        mf(d, "setClearDepth:\0", 1.0);
+        let e = m1(commands, "renderCommandEncoderWithDescriptor:\0", p);
+        m1(e, "setDepthStencilState:\0", self.shadow_test);
+        mu(e, "setDepthClipMode:\0", 1);
+        mfff(e, "setDepthBias:slopeScale:clamp:\0", 1.0, 1.6, 0.0);
+        self.common(e, here, frame_at);
+        m1(e, "setRenderPipelineState:\0", self.pipes.creature_shadow);
+        let cast = std::mem::replace(&mut self.cast, Buckets::new(0));
+        if self.skip & 1 == 0 { self.creatures_of(e, &cast); }
+        self.cast = cast;
+        m1(e, "setRenderPipelineState:\0", self.pipes.rock_shadow);
+        let stones = std::mem::replace(&mut self.stones_cast, Buckets::new(0));
+        for k in 0..STONES { self.model(e, self.rocks[k], &stones.lists[k]); }
+        self.stones_cast = stones;
+        let me = self.hero_instance(s, hero, dying);
+        if dying < 1.0 {
+            m1(e, "setRenderPipelineState:\0", self.pipes.hero_shadow);
+            self.model(e, self.hero, &[me]);
+        }
+        if broken && self.skip & 32 == 0 {
+            m1(e, "setRenderPipelineState:\0", self.pipes.slab_shadow);
+            miu(e, "setVertexTexture:atIndex:\0", self.noise, 0);
+            // The top is left out: what goes in there comes out at the sides.
+            self.draw_slabs(e, 3, outline_at);
+        }
+        m0(e, "endEncoding\0");
+
+        // The scene.
+        let p = pass(self.targets.color, 0);
+        let c = mu(m0(p, "colorAttachments\0"), "objectAtIndexedSubscript:\0", 0);
+        m1(c, "setResolveTexture:\0", self.targets.scene);
+        mu(c, "setStoreAction:\0", 2);
+        let d = m0(p, "depthAttachment\0");
+        m1(d, "setTexture:\0", self.targets.depth_ms);
+        m1(d, "setResolveTexture:\0", self.targets.depth);
+        mu(d, "setLoadAction:\0", 2);
+        mu(d, "setStoreAction:\0", 2);
+        mf(d, "setClearDepth:\0", 0.0);
+        let e = m1(commands, "renderCommandEncoderWithDescriptor:\0", p);
+        m1(e, "setDepthStencilState:\0", self.test_write);
+        self.common(e, here, frame_at);
+        miuu(e, "setFragmentBuffer:offset:atIndex:\0", here, frame_at, 0);
+        miuu(e, "setFragmentBuffer:offset:atIndex:\0", here, light_at, 4);
+        miuu(e, "setFragmentBuffer:offset:atIndex:\0", here, cell_at, 5);
+        miuu(e, "setFragmentBuffer:offset:atIndex:\0", self.tiles, 0, 6);
+        miuu(e, "setFragmentBuffer:offset:atIndex:\0", here, water_at, 7);
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", here, water_at, 7);
+        set_texture(e, self.noise, 0);
+        set_texture(e, self.shadow, 1);
+        miu(e, "setVertexTexture:atIndex:\0", self.noise, 0);
+
+        m1(e, "setRenderPipelineState:\0", self.pipes.creature);
+        let alive = std::mem::replace(&mut self.alive, Buckets::new(0));
+        if self.skip & 2 == 0 { self.creatures_of(e, &alive); }
+        self.alive = alive;
+        m1(e, "setRenderPipelineState:\0", self.pipes.dying);
+        let dead = std::mem::replace(&mut self.dead, Buckets::new(0));
+        self.creatures_of(e, &dead);
+        self.dead = dead;
+        if dying < 1.0 {
+            m1(e, "setDepthStencilState:\0", self.test_hidden);
+            m1(e, "setRenderPipelineState:\0", self.pipes.hidden);
+            self.model(e, self.hero, &[me]);
+            m1(e, "setDepthStencilState:\0", self.test_write);
+            m1(e, "setRenderPipelineState:\0", self.pipes.hero);
+            self.model(e, self.hero, &[me]);
+            let (n, r) = s.blades();
+            let mut swords: Vec<Inst> = Vec::with_capacity(n);
+            for k in 0..n {
+                let p = blade_at(s, hero, k, n, r, 0.0, 0.0);
+                // The sword points outwards and leans into its turn.
+                swords.push([p.x, p.y, p.z, s.blade_angle + k as f32 / n as f32 * TAU + 0.25, 1.25, -0.08, 0.35, dying, 0.0, 0.0, 0.0, 0.0]);
+            }
+            self.model(e, self.sword, &swords);
+        }
+        m1(e, "setRenderPipelineState:\0", self.pipes.rock);
+        let stones = std::mem::replace(&mut self.stones, Buckets::new(0));
+        for k in 0..STONES { self.model(e, self.rocks[k], &stones.lists[k]); }
+        self.stones = stones;
+        let mut gems: Vec<Inst> = Vec::with_capacity(s.gems.len());
+        for g in s.gems.iter() {
+            let size = (0.52 + 0.05 * g.value.min(9.0)) * if g.kind > 0 { 1.5 } else { 1.0 };
+            gems.push([g.x, ground(g.x, g.z) + g.y + 0.10 * (clock * 2.5 + g.x).sin(), g.z, g.x * 3.0, size, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, g.kind as f32]);
+        }
+        m1(e, "setRenderPipelineState:\0", self.pipes.gem);
+        self.model(e, self.gem, &gems);
+
+        if self.skip & 64 == 0 { self.swarm(e, s); }
+
+        m1(e, "setRenderPipelineState:\0", self.pipes.grass);
+        for far in [false, true] {
+            let (space, side, wide) = if far { (0.36f32, 372usize, 0.034f32) } else { (0.155, 290, 0.017) };
+            let ring = [space, side as f32, wide, if far { 1.0 } else { 0.0 }];
+            miuu(e, "setVertexBytes:length:atIndex:\0", ring.as_ptr() as Id, 16, 1);
+            if self.skip & 4 == 0 { draw(e, STRIP, 7, side * side, 0); }
+        }
+        if self.skip & 32 != 0 {
+        } else if broken {
+            m1(e, "setRenderPipelineState:\0", self.pipes.slab);
+            self.draw_slabs(e, 0, outline_at);
+            self.draw_slabs(e, 1, outline_at);
+            self.draw_slabs(e, 2, outline_at);
+            self.draw_slabs(e, 4, outline_at);
+        } else {
+            m1(e, "setRenderPipelineState:\0", self.pipes.ground);
+            draw(e, TRIANGLES, 6, 256 * 256, 0);
+        }
+        m1(e, "setRenderPipelineState:\0", self.pipes.sky);
+        if self.skip & 512 == 0 { draw(e, TRIANGLES, 3, 1, 0); }
+        if water.on {
+            // The great wave looks at what is inside it, which costs more than the calm sea.
+            m1(e, "setRenderPipelineState:\0", if field.surge.height > 0.01 { self.pipes.flood } else { self.pipes.water });
+            draw(e, TRIANGLES, 6, 256 * 256, 0);
+        }
+
+        // Light and smoke in the air.
+        m1(e, "setDepthStencilState:\0", self.test_only);
+        let mut list = std::mem::take(&mut self.scratch);
+        self.find_particles(s, hero, &mut list);
+        let at = self.put(&list);
+        m1(e, "setRenderPipelineState:\0", self.pipes.part);
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", here, at, 2);
+        if self.skip & 8 == 0 { draw(e, STRIP, 4, list.len() / 12, 0); }
+        self.find_beams(s, hero, &mut list);
+        if list.len() > 0 {
+            let at = self.put(&list);
+            m1(e, "setRenderPipelineState:\0", self.pipes.beam);
+            miuu(e, "setVertexBuffer:offset:atIndex:\0", here, at, 2);
+            draw(e, STRIP, 4, list.len() / 12, 0);
+        }
+        self.scratch = list;
+        m1(e, "setRenderPipelineState:\0", self.pipes.ember);
+        if self.skip & 8 == 0 { draw(e, STRIP, 4, 1400 + (3600.0 * look[35].min(1.0)) as usize, 0); }
+        m0(e, "endEncoding\0");
+
+        // Shafts of light, then bloom.
+        let t = [self.targets.depth, self.shadow, self.noise, null()];
+        if self.skip & 16 == 0 { self.screen(commands, self.targets.shafts, 0, self.pipes.shafts, &t, here, frame_at, 0.0); }
+        let t = [self.targets.shafts, self.targets.depth, null(), null()];
+        self.screen(commands, self.targets.shafts2, 0, self.pipes.blur, &t, here, frame_at, 0.0);
+        for k in 0..if self.skip & 1024 == 0 { BLOOM } else { 0 } {
+            let from = if k == 0 { self.targets.scene } else { self.targets.bloom[k - 1] };
+            let t = [from, self.targets.shafts2, null(), null()];
+            self.screen(commands, self.targets.bloom[k], 0, self.pipes.down, &t, here, frame_at, if k == 0 { 1.0 } else { 0.0 });
+        }
+        for k in (0..if self.skip & 1024 == 0 { BLOOM - 1 } else { 0 }).rev() {
+            let t = [self.targets.bloom[k + 1], null(), null(), null()];
+            self.screen(commands, self.targets.bloom[k], 1, self.pipes.up, &t, here, frame_at, 0.0);
+        }
+
+        // The last pass goes to the window, with the text on top.
+        let e = m1(commands, "renderCommandEncoderWithDescriptor:\0", pass(out, 0));
+        m1(e, "setRenderPipelineState:\0", self.pipes.last);
+        miuu(e, "setFragmentBuffer:offset:atIndex:\0", here, frame_at, 0);
+        set_texture(e, self.targets.scene, 0);
+        set_texture(e, self.targets.bloom[0], 1);
+        set_texture(e, self.targets.shafts2, 2);
+        set_texture(e, self.noise, 3);
+        draw(e, TRIANGLES, 3, 1, 0);
+        if ui.count() > 0 {
+            let at = self.put(&ui.quads);
+            let screen = [sw as f32, sh as f32, 0.0, 0.0];
+            m1(e, "setRenderPipelineState:\0", self.pipes.quad);
+            miuu(e, "setVertexBytes:length:atIndex:\0", screen.as_ptr() as Id, 16, 0);
+            miuu(e, "setVertexBuffer:offset:atIndex:\0", here, at, 2);
+            set_texture(e, self.font_texture, 0);
+            draw(e, STRIP, 4, ui.count(), 0);
+        }
+        m0(e, "endEncoding\0");
+        // Each picture stays for a 60th of a second. The time that is left goes to a sharper picture.
+        if !drawable.is_null() { mif(commands, "presentDrawable:afterMinimumDuration:\0", drawable, 1.0 / 60.0); }
+        m0(commands, "commit\0");
+        self.turn = (self.turn + 1) % FRAMES;
+    }
+
+    /// Finds the plates of the broken ground that the camera sees, up to `reach` from the hero.
+    #[inline(never)]
+    fn find_slabs(&mut self, s: &Sim, cam: &Camera, aspect: f32, middle: V3, reach: f32) {
+        for l in self.slabs.iter_mut() { l.clear(); }
+        let p = plates();
+        let ty = (cam.fov * 0.5).tan();
+        let tx = ty * aspect;
+        let (ky, kx) = ((1.0 + ty * ty).sqrt(), (1.0 + tx * tx).sqrt());
+        let curve = s.curve();
+        // The closed world has no ground beyond the point above the hero.
+        let reach = if curve > 1e-6 { reach.min(PI / curve + 16.0) } else { reach };
+        let shade = 80.0 * s.view.min(1.8);
+        // The ball that holds a plate with its root.
+        let radius = 22.0;
+        // With ten million there are 80,000 plates, so whole groups of 16 are left out first.
+        let (low, high) = p.now.iter().fold((0.0f32, 0.0f32), |a, n| (a.0.min(n[0]), a.1.max(n[0])));
+        // One that falls into the deep doesn't count, or else no group would be left out.
+        let wide = GROUP_SIDE * 0.75 + radius + high.max(-low).min(24.0);
+        let group = |v: f32| (v / GROUP_SIDE).floor() as i32;
+        let (first, rows) = (group(s.hero.z - reach), (group(s.hero.z + reach) - group(s.hero.z - reach) + 1) as usize);
+        let (hero, eye) = ((s.hero.x, s.hero.z), cam.eye);
+        // The threads that move the far swarm have nothing to do now, so they share the rows.
+        let (next, found) = (Mutex::new(0usize), Mutex::new(Vec::<(usize, [Vec<[f32; 4]>; 5])>::new()));
+        let work = |_: usize| loop {
+            let turn = match next.lock() { Ok(mut n) => { *n += 1; *n - 1 } Err(_) => return };
+            if turn >= rows { return; }
+            let row = first + turn as i32;
+            let mut lists = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for column in group(hero.0 - reach)..group(hero.0 + reach) + 1 {
+                let (x, z) = ((column as f32 + 0.5) * GROUP_SIDE, (row as f32 + 0.5) * GROUP_SIDE);
+                let (dx, dz) = (x - hero.0, z - hero.1);
+                if dx * dx + dz * dz > (reach + wide) * (reach + wide) { continue; }
+                let casts = (x - middle.x).abs() < shade + wide && (z - middle.z).abs() < shade + wide;
+                let to = bent(v3(x, -6.0, z), hero.0, hero.1, curve).sub(eye);
+                let deep = to.dot(cam.fwd);
+                let hidden = deep < -wide || to.dot(cam.right).abs() > deep * tx + wide * kx || to.dot(cam.up).abs() > deep * ty + wide * ky;
+                if hidden && !casts { continue; }
+                let (tile_x, tile_z) = ((column as f32 / 4.0).floor() * PLATE_SPAN, (row as f32 / 4.0).floor() * PLATE_SPAN);
+                for cell in 0..16 {
+                    let k = ((row & 3) * 4 + cell / 4) as usize * 16 + ((column & 3) * 4 + cell % 4) as usize;
+                    let x = p.site[k][0] + tile_x;
+                    let z = p.site[k][1] + tile_z;
+                    let (dx, dz) = (x - hero.0, z - hero.1);
+                    if dx * dx + dz * dz > reach * reach { continue; }
+                    let to = bent(v3(x, p.now[k][0] - 6.0, z), hero.0, hero.1, curve).sub(eye);
+                    let away = to.len();
+                    let slab = [x, z, k as f32, away];
+                    if (x - middle.x).abs() < shade && (z - middle.z).abs() < shade { lists[3].push(slab); }
+                    let deep = to.dot(cam.fwd);
+                    if deep < -radius || to.dot(cam.right).abs() > deep * tx + radius * kx || to.dot(cam.up).abs() > deep * ty + radius * ky { continue; }
+                    lists[if away < 135.0 { 0 } else if away < 420.0 { 1 } else if away < 1000.0 { 2 } else { 4 }].push(slab);
+                }
+            }
+            if let Ok(mut all) = found.lock() { all.push((turn, lists)); }
+        };
+        match &s.crews { Some((teams, _)) => teams.run(&work, &mut || work(0)), None => work(0) }
+        if let Ok(mut all) = found.lock() {
+            // Always in the same order, or else equal games would not give equal pictures.
+            all.sort_by_key(|f| f.0);
+            for (_, lists) in all.iter() { for (to, from) in self.slabs.iter_mut().zip(lists.iter()) { to.extend_from_slice(from); } }
+        };
+    }
+
+    /// Draws a list of plates.
+    fn draw_slabs(&mut self, e: Id, list: usize, outline_at: usize) {
+        let count = self.slabs[list].len();
+        if count == 0 { return; }
+        let at = self.put_bytes(self.slabs[list].as_ptr() as *const u8, count * 16);
+        let here = self.frames[self.turn];
+        let (around, top, body, _) = SLAB_RINGS[list];
+        let rings = [around as i32, top as i32, body as i32, 0];
+        miuu(e, "setVertexBytes:length:atIndex:\0", rings.as_ptr() as Id, 16, 1);
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", here, at, 2);
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", here, outline_at, 3);
+        let (start, corners) = self.slab_parts[list];
+        draw_indexed(e, corners, self.slab_indices, start * 4, count, 0, 0);
+        self.triangles += corners / 3 * count;
+    }
+
+    fn hero_instance(&self, s: &Sim, hero: V3, dying: f32) -> Inst {
+        let h = &s.hero;
+        let v = (h.vx * h.vx + h.vz * h.vz).sqrt().min(12.0);
+        let lift = 0.16 + 0.07 * (s.time * 2.2).sin();
+        [hero.x, hero.y + lift, hero.z, h.yaw, 1.32, 0.030 * v, -0.55 * h.bank, dying, v * 0.11, h.bank, 0.0, 0.0]
+    }
+
+    /// The far swarm. The simulation has already written it to memory that the graphics processor reads.
+    #[inline(never)]
+    fn swarm(&mut self, e: Id, s: &Sim) {
+        let horde = match &s.horde { Some(h) => h, None => return };
+        if s.list.id.is_null() { return; }
+        for points in [false, true] {
+            if self.skip & if points { 128 } else { 256 } != 0 { continue; }
+            m1(e, "setRenderPipelineState:\0", if points { self.pipes.dot } else { self.pipes.far });
+            for slice in 0..horde.slices() {
+                let at = (slice * horde.copies() + horde.copy[slice]) * SLICE * DRAWN_BYTES;
+                miuu(e, "setVertexBuffer:offset:atIndex:\0", s.list.id, at, 2);
+                let age = [horde.age(slice), 0.0, 0.0, 0.0];
+                miuu(e, "setVertexBytes:length:atIndex:\0", age.as_ptr() as Id, 16, 3);
+                for d in horde.drawn[slice].iter() {
+                    if points {
+                        if d.points > 0 { draw_points(e, d.end - d.points, d.points); self.seen += d.points; }
+                    } else {
+                        for (mesh, first, count) in [(self.far, 0, d.fine), (self.far_light, d.fine, d.models - d.fine)] {
+                            if count == 0 { continue; }
+                            draw_indexed(e, mesh.count, self.indices, mesh.first * 4, count, mesh.base, d.start + first);
+                            self.triangles += mesh.count / 3 * count;
+                            self.seen += count;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Prints how many triangles each model has, and how many of it the last picture shows.
+    pub fn tell(&self) {
+        for (what, b) in [("seen", &self.alive), ("casts a shadow", &self.cast), ("dissolves", &self.dead)] {
+            let mut line = String::new();
+            for k in 0..12 { line.push_str(&format!(" {}x{}", b.lists[k].len(), self.creatures[k].count / 3)); }
+            println!("  {}:{}", what, line);
+        }
+        println!("  far models: {} and {} triangles", self.far.count / 3, self.far_light.count / 3);
+        let mut line = String::new();
+        for (list, part) in self.slabs.iter().zip(self.slab_parts.iter()) { line.push_str(&format!(" {}x{}", list.len(), part.1 / 3)); }
+        println!("  plates:{}", line);
+    }
+
+    /// Waits until the memory that the next frame writes is free.
+    pub fn ready(&mut self) { self.wait(self.turn); }
+
+    fn creatures_of(&mut self, e: Id, b: &Buckets) {
+        for kind in 0..4 {
+            let hips = [hip_z(kind, 0), hip_z(kind, 1), 0.0, 1.0];
+            miuu(e, "setVertexBytes:length:atIndex:\0", hips.as_ptr() as Id, 16, 3);
+            for detail in 0..3 { self.model(e, self.creatures[kind * 3 + detail], &b.lists[kind * 3 + detail]); }
+        }
+    }
+
+    fn common(&self, e: Id, here: Id, frame_at: usize) {
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", here, frame_at, 0);
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", self.vertices, 0, 1);
+        miuu(e, "setVertexBuffer:offset:atIndex:\0", self.tiles, 0, 6);
+    }
+
+    /// Fills `out` with what `pipe` makes of the textures.
+    fn screen(&self, commands: Id, out: Id, load: usize, pipe: Id, textures: &[Id; 4], here: Id, frame_at: usize, k: f32) {
+        let e = m1(commands, "renderCommandEncoderWithDescriptor:\0", pass(out, load));
+        m1(e, "setRenderPipelineState:\0", pipe);
+        miuu(e, "setFragmentBuffer:offset:atIndex:\0", here, frame_at, 0);
+        let more = [k, 0.0f32, 0.0, 0.0];
+        miuu(e, "setFragmentBytes:length:atIndex:\0", more.as_ptr() as Id, 16, 1);
+        for j in 0..4 { if !textures[j].is_null() { set_texture(e, textures[j], j); } }
+        draw(e, TRIANGLES, 3, 1, 0);
+        m0(e, "endEncoding\0");
+    }
+
+    /// Waits until the graphics processor is done with the frame in this slot.
+    fn wait(&mut self, slot: usize) {
+        let c = self.busy[slot];
+        if c.is_null() { return; }
+        m0(c, "waitUntilCompleted\0");
+        if gu(c, "status\0") == 5 {
+            eprintln!("RATTLED: the graphics processor stopped: {}", from_nsstring(m0(m0(c, "error\0"), "localizedDescription\0")));
+        }
+        self.last_ms = (gf(c, "GPUEndTime\0") - gf(c, "GPUStartTime\0")) * 1000.0;
+        self.gpu_ms += (self.last_ms - self.gpu_ms) * 0.1;
+        m0(c, "release\0");
+        self.busy[slot] = null();
+    }
+
+    pub fn finish(&mut self) { for k in 0..FRAMES { self.wait(k); } }
+
+    /// A texture that a picture can be read back from.
+    pub fn picture(&self, w: usize, h: usize) -> Id { texture(self.device, BGRA8, w, h, 1, 1, SHARED, 5) }
+}

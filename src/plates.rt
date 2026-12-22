@@ -1,0 +1,125 @@
+//! The shapes of the plates that the ground breaks into. Each plate is drawn as a body of its own, with a top, sides and a root.
+
+use crate::math::*;
+
+/// The points around a plate. Every fourth one is enough from far away, and the corners are always among those.
+pub const AROUND: usize = 64;
+const GROUPS: usize = AROUND / 4;
+
+type Corner = (f32, f32);
+
+struct Side { nx: f32, nz: f32, away: f32 }
+
+pub struct Shapes {
+    /// For each plate, the lines to its neighbours, seen from its site.
+    sides: Vec<Vec<Side>>,
+    /// The middle of each plate, seen from its site.
+    pub middle: Vec<Corner>,
+    /// This frame's outlines: `AROUND` points for each plate, seen from its site.
+    pub outline: Vec<f32>,
+    /// How far each plate's edge had crumbled away when its outline was found.
+    crumbled: Vec<f32>,
+    next: usize,
+    corners: Vec<Corner>, spare: Vec<Corner>,
+}
+
+/// Cuts off what is farther than `away` along `(nx, nz)`.
+fn cut(corners: &mut Vec<Corner>, spare: &mut Vec<Corner>, nx: f32, nz: f32, away: f32) {
+    spare.clear();
+    let n = corners.len();
+    for k in 0..n {
+        let (a, b) = (corners[k], corners[(k + 1) % n]);
+        let (over_a, over_b) = (a.0 * nx + a.1 * nz - away, b.0 * nx + b.1 * nz - away);
+        if over_a <= 0.0 { spare.push(a); }
+        if (over_a < 0.0 && over_b > 0.0) || (over_a > 0.0 && over_b < 0.0) {
+            let t = over_a / (over_a - over_b);
+            spare.push((mix(a.0, b.0, t), mix(a.1, b.1, t)));
+        }
+    }
+    std::mem::swap(corners, spare);
+}
+
+fn length(a: Corner, b: Corner) -> f32 { ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() }
+
+impl Shapes {
+    pub fn new() -> Shapes {
+        let p = plates();
+        let mut sides: Vec<Vec<Side>> = Vec::new();
+        let mut middle: Vec<Corner> = Vec::new();
+        let (mut corners, mut spare): (Vec<Corner>, Vec<Corner>) = (Vec::new(), Vec::new());
+        for k in 0..PLATES {
+            let mut all: Vec<Side> = Vec::new();
+            corners.clear();
+            for c in [(-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)] { corners.push(c); }
+            for j in 0..PLATES {
+                if j == k { continue; }
+                let (dx, dz) = (near_way(p.site[j][0], p.site[k][0]), near_way(p.site[j][1], p.site[k][1]));
+                let d = (dx * dx + dz * dz).sqrt();
+                if d > 80.0 { continue; }
+                let side = Side { nx: dx / d, nz: dz / d, away: d * 0.5 };
+                cut(&mut corners, &mut spare, side.nx, side.nz, side.away);
+                all.push(side);
+            }
+            // Only the neighbours that the plate touches matter. That stays so when its edge crumbles.
+            all.retain(|s| corners.iter().any(|c| c.0 * s.nx + c.1 * s.nz > s.away - 1e-3));
+            sides.push(all);
+            let (mut x, mut z, mut area) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..corners.len() {
+                let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+                let part = a.0 * b.1 - b.0 * a.1;
+                x += (a.0 + b.0) * part; z += (a.1 + b.1) * part; area += part * 3.0;
+            }
+            middle.push((x / area, z / area));
+        }
+        Shapes { sides, middle, outline: vec![0.0; PLATES * AROUND * 2], crumbled: vec![-1.0; PLATES], next: 0, corners, spare }
+    }
+
+    /// Finds the outline of every plate for how far its edge has crumbled away now.
+    pub fn update(&mut self) {
+        let p = plates();
+        // Nobody sees less than a centimetre, and most plates keep their edge for long. When all of them change at once,
+        // they take turns.
+        let mut left = PLATES / 5;
+        for _ in 0..PLATES {
+            self.next = (self.next + 1) % PLATES;
+            let k = self.next;
+            if (p.now[k][3] - self.crumbled[k]).abs() < 0.01 { continue; }
+            if self.crumbled[k] >= 0.0 {
+                if left == 0 { break; }
+                left -= 1;
+            }
+            self.crumbled[k] = p.now[k][3];
+            let m = self.middle[k];
+            self.corners.clear();
+            for c in [(-40.0, -40.0), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)] { self.corners.push(c); }
+            for s in self.sides[k].iter() { cut(&mut self.corners, &mut self.spare, s.nx, s.nz, s.away - p.now[k][3]); }
+            let n = self.corners.len();
+            let at = k * AROUND * 2;
+            if n < 3 || n > GROUPS {
+                for i in 0..AROUND { self.outline[at + i * 2] = m.0; self.outline[at + i * 2 + 1] = m.1; }
+                continue;
+            }
+            // Each side gets one group of points, and the longest ones share the rest.
+            let mut groups = [1usize; GROUPS];
+            for _ in n..GROUPS {
+                let (mut best, mut widest) = (0, -1.0f32);
+                for i in 0..n {
+                    let wide = length(self.corners[i], self.corners[(i + 1) % n]) / groups[i] as f32;
+                    if wide > widest { best = i; widest = wide; }
+                }
+                groups[best] += 1;
+            }
+            let mut to = at;
+            for i in 0..n {
+                let (a, b) = (self.corners[i], self.corners[(i + 1) % n]);
+                let points = groups[i] * 4;
+                for j in 0..points {
+                    let t = j as f32 / points as f32;
+                    self.outline[to] = mix(a.0, b.0, t);
+                    self.outline[to + 1] = mix(a.1, b.1, t);
+                    to += 2;
+                }
+            }
+        }
+    }
+}

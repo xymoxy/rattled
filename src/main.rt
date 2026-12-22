@@ -1,0 +1,735 @@
+#![dialect(Rust)]
+//! RATTLED: a game about ten million rats and one light.
+//!
+//! For its makers:
+//! - `--bot SECONDS [MODE [STAGE]]` plays by itself in the window and prints the speed. `report.sh` uses `--report SECONDS MODE`, which goes through every stage.
+//! - `--stages DIR [MODE [STAGE]]` saves pictures of the stages without a window, and `--turns` of the changes between them.
+//! - `--report SECONDS MODE FILE` is what `film.sh` records: the window has the shape of the trailer, and the sounds go to the file. `--score FILE` writes the trailer's music.
+//! - `--film SHOT FILE WIDTH HEIGHT EVERY` makes a shot of the trailer, as raw pixels. `film.sh` makes the whole trailer.
+//! - `--opening DIR [MODE]` saves pictures of the first two minutes, and `--flight DIR [MODE [STAGE]]` of the flight. `--angles DIR [MODE [STAGE]]` shows how far the player can move the camera up and down.
+//! - `--footing 1` runs over the broken ground and prints whether the hero ever sinks into it. `--crowd MODE` counts how many go around others and climb over them. `--cost MODE STAGE` prints how long each part of the picture takes.
+//! - `--shot DIR` and `--models DIR` save pictures of the game and of each model, `--balance GAMES` plays without pictures, and `--wav FILE` saves the sound.
+
+mod audio;
+mod crew;
+mod debris;
+mod film;
+mod game;
+mod gfx;
+mod horde;
+mod math;
+mod mesh;
+mod objc;
+mod plates;
+mod sim;
+mod text;
+mod water;
+mod world;
+
+use audio::*;
+use game::*;
+use gfx::*;
+use math::*;
+use objc::*;
+use sim::{CROWD, MODES};
+use std::time::Instant;
+use text::*;
+use world::{STAGES, STAGE_NAMES};
+
+fn save(gfx: &mut Gfx, t: Id, w: usize, h: usize, path: &str) {
+    gfx.finish();
+    let mut pixels: Vec<u8> = vec![0; w * h * 4];
+    download(t, w, h, &mut pixels, w * 4);
+    let mut out: Vec<u8> = Vec::with_capacity(pixels.len() + 54);
+    out.extend_from_slice(b"BM");
+    for v in [(w * h * 4 + 54) as u32, 0, 54, 40, w as u32, (h as u32).wrapping_neg(), 0x0020_0001, 0, (w * h * 4) as u32, 2835, 2835, 0, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&pixels);
+    if std::fs::write(path, &out).is_err() { eprintln!("RATTLED: can't write {}", path); }
+}
+
+/// Plays each part of the game without a window, and saves a picture of it.
+fn pictures(gfx: &mut Gfx, font: &Font, dir: &str) {
+    let (w, h) = (1512usize, 945usize);
+    let t = gfx.picture(w, h);
+    gfx.scale = 1.0;
+    let mut g = Game::new(9);
+    g.keep = false;
+    let mut n = 0;
+    let mut frames = 0u32;
+    let start = Instant::now();
+    let mut run = |g: &mut Game, gfx: &mut Gfx, seconds: f32, name: &str| {
+        for _ in 0..(seconds * 60.0) as usize {
+            let p = unsafe { objc_autoreleasePoolPush() };
+            gfx.ready();
+                g.update(1.0 / 60.0, &NO_KEYS, w as f32, h as f32);
+            g.draw(gfx, font, t, null(), w as f32, h as f32);
+            frames += 1;
+            unsafe { objc_autoreleasePoolPop(p); }
+        }
+        n += 1;
+        save(gfx, t, w, h, &format!("{}/{}{}.bmp", dir, n, name));
+        println!("{}: {} ms on the GPU, {} triangles, {} enemies, {} kills", name, gfx.last_ms, gfx.triangles, g.sim.enemies.len(), g.sim.kills);
+    };
+    run(&mut g, gfx, 3.0, "title");
+    g.start(0);
+    g.bot = true;
+    run(&mut g, gfx, 12.0, "early");
+    g.start(1);
+    g.sim.immortal = true;
+    run(&mut g, gfx, 5.0, "full");
+    g.sim.burst();
+    run(&mut g, gfx, 0.35, "burst");
+    run(&mut g, gfx, 0.9, "after");
+    g.bot = false;
+    g.sim.picks = 1;
+    g.sim.slow = 0.0;
+    run(&mut g, gfx, 1.0, "cards");
+    g.sim.picks = 0;
+    g.state = State::Play;
+    g.sim.hero.hp = 0.0;
+    run(&mut g, gfx, 0.8, "dying");
+    run(&mut g, gfx, 1.6, "dead");
+    println!("{} frames a second", frames as f64 / start.elapsed().as_secs_f64());
+}
+
+/// Plays every stage in `mode`, or only the stage `only`, and saves a few pictures of each. With `turns`, it saves how each stage becomes the next one.
+fn stages(gfx: &mut Gfx, font: &Font, dir: &str, mode: usize, only: usize, turns: bool) {
+    let (w, h) = (1512usize, 945usize);
+    let t = gfx.picture(w, h);
+    gfx.scale = 1.0;
+    let mut g = Game::new(9);
+    g.keep = false;
+    g.start(mode);
+    g.bot = true;
+    g.sim.immortal = true;
+    let mut frame = |g: &mut Game, gfx: &mut Gfx| {
+        let p = unsafe { objc_autoreleasePoolPush() };
+        gfx.ready();
+        g.update(1.0 / 60.0, &NO_KEYS, w as f32, h as f32);
+        g.draw(gfx, font, t, null(), w as f32, h as f32);
+        unsafe { objc_autoreleasePoolPop(p); }
+    };
+    for stage in 0..STAGES {
+        if only < STAGES && only != stage { continue; }
+        g.sim.world.jump(stage);
+        g.settle();
+        g.sim.steady = true;
+        g.sim.world.hold = true;
+        if turns {
+            for _ in 0..180 { frame(&mut g, gfx); }
+            let next = g.sim.world.next();
+            g.sim.world.enter(next);
+            for (k, seconds) in [0.5f32, 1.0, 1.5, 2.0, 3.0, 4.0].into_iter().enumerate() {
+                for _ in 0..(seconds * 60.0) as usize { frame(&mut g, gfx); }
+                save(gfx, t, w, h, &format!("{}/t{}{}.bmp", dir, stage, ["a", "b", "c", "d", "e", "f"][k]));
+            }
+            continue;
+        }
+        for (k, seconds) in [4.0f32, 5.0, 6.0].into_iter().enumerate() {
+            for _ in 0..(seconds * 60.0) as usize { frame(&mut g, gfx); }
+            save(gfx, t, w, h, &format!("{}/m{}s{}{}.bmp", dir, mode, stage, ["a", "b", "c"][k]));
+            println!("{}: {} ms on the GPU, near {} ms (stones {}, enemies {}, corpses {}, water {}), far {} ms, {} thousand triangles, {} enemies, {} seen, {} pieces, {} kills", STAGE_NAMES[stage], gfx.last_ms as f32, g.sim.near_ms, g.sim.parts_ms[0], g.sim.parts_ms[1], g.sim.parts_ms[2], g.sim.water.ms, match &g.sim.horde { Some(h) => h.ms, None => 0.0 },
+                gfx.triangles / 1000, g.sim.count(), gfx.seen, g.sim.debris.chunks.len(), g.sim.kills);
+        }
+    }
+}
+
+/// Pictures of the flight, and of the swarm that climbs after the hero.
+fn flight(gfx: &mut Gfx, font: &Font, dir: &str, mode: usize, stage: usize) {
+    let (w, h) = (1512usize, 945usize);
+    let t = gfx.picture(w, h);
+    gfx.scale = 1.0;
+    let mut g = Game::new(9);
+    g.keep = false;
+    g.start(mode);
+    g.bot = true;
+    g.sim.immortal = true;
+    g.settle();
+    g.sim.level = g.sim.level.max(5);
+    if stage < STAGES { g.sim.world.jump(stage); }
+    g.sim.world.hold = true;
+    // The flight begins when the swarm has come near.
+    g.sim.hero.air = 0.0;
+    let mut highest = 0.0f32;
+    for k in 1..13usize {
+        for _ in 0..if k == 1 { 60 * 9 } else { 55 } {
+            let p = unsafe { objc_autoreleasePoolPush() };
+            gfx.ready();
+            g.update(1.0 / 60.0, &NO_KEYS, w as f32, h as f32);
+            g.draw(gfx, font, t, null(), w as f32, h as f32);
+            unsafe { objc_autoreleasePoolPop(p); }
+        }
+        save(gfx, t, w, h, &format!("{}/f{}_{:02}.bmp", dir, mode, k));
+        let pile = g.sim.enemies.iter().filter(|e| e.on_pile).count();
+        for e in g.sim.enemies.iter() { if e.on_pile { highest = highest.max(e.hop); } }
+        println!("picture {}: hero {} m up, {} left, {} on others, highest {} m, {} ms on the GPU, {} ms for the simulation", k, g.sim.hero.fly, g.sim.hero.air, pile, highest, gfx.last_ms as f32, g.sim.near_ms);
+    }
+}
+
+/// Moves the camera from its lowest to its highest place, first over the running hero and then over the flying one.
+fn angles(gfx: &mut Gfx, font: &Font, dir: &str, mode: usize, stage: usize) {
+    let (w, h) = (1512usize, 945usize);
+    let t = gfx.picture(w, h);
+    gfx.scale = 1.0;
+    let mut g = Game::new(9);
+    g.keep = false;
+    g.start(mode);
+    g.bot = true;
+    g.sim.immortal = true;
+    g.settle();
+    g.sim.level = g.sim.level.max(5);
+    if stage < STAGES { g.sim.world.jump(stage); }
+    g.sim.world.hold = true;
+    for flying in 0..2usize {
+        g.sim.hero.air = 0.0;
+        for _ in 0..60 * 6 { g.update(1.0 / 60.0, &NO_KEYS, w as f32, h as f32); }
+        for k in 0..6usize {
+            for n in 0..30 {
+                let p = unsafe { objc_autoreleasePoolPush() };
+                gfx.ready();
+                let tilt = if k == 0 { -1.0 } else { 0.34 / 30.0 };
+                g.sim.hero.air = flying as f32;
+                g.update(1.0 / 60.0, &Keys { tilt, ..NO_KEYS }, w as f32, h as f32);
+                if n == 29 { g.draw(gfx, font, t, null(), w as f32, h as f32); }
+                unsafe { objc_autoreleasePoolPop(p); }
+            }
+            gfx.ready();
+            save(gfx, t, w, h, &format!("{}/a{}_{}.bmp", dir, flying, k));
+            println!("{} picture {}: {} ms on the GPU", if flying == 1 { "flying" } else { "running" }, k, gfx.last_ms as f32);
+        }
+    }
+}
+
+/// Starts a game in `mode` as a player sees it, and saves pictures of its first two minutes.
+fn opening(gfx: &mut Gfx, font: &Font, dir: &str, mode: usize) {
+    let (w, h) = (1512usize, 945usize);
+    let t = gfx.picture(w, h);
+    gfx.scale = 1.0;
+    let mut g = Game::new(9);
+    g.keep = false;
+    g.start(mode);
+    g.bot = true;
+    g.sim.immortal = true;
+    let mut frames = 0usize;
+    for seconds in [1usize, 4, 8, 11, 14, 17, 22, 30, 40, 55, 80, 120] {
+        while frames < seconds * 60 {
+            let p = unsafe { objc_autoreleasePoolPush() };
+            gfx.ready();
+            g.update(1.0 / 60.0, &NO_KEYS, w as f32, h as f32);
+            g.draw(gfx, font, t, null(), w as f32, h as f32);
+            unsafe { objc_autoreleasePoolPop(p); }
+            frames += 1;
+        }
+        save(gfx, t, w, h, &format!("{}/o{}_{:03}.bmp", dir, mode, seconds));
+        println!("{} s: {} enemies, {} near, level {}, {} kills, {} ms on the GPU", seconds, g.sim.count(), g.sim.enemies.len(), g.sim.level, g.sim.kills, gfx.last_ms as f32);
+    }
+}
+
+/// Saves pictures of every model from close by.
+fn models(gfx: &mut Gfx, dir: &str) {
+    let (w, h) = (1100usize, 800usize);
+    let t = gfx.picture(w, h);
+    gfx.scale = 1.0;
+    let mut g = Game::new(9);
+    g.keep = false;
+    g.sim.exhibit();
+    g.sim.hero.x = 60.0;
+    g.sim.hero.z = -40.0;
+    // The name, the place, the height of the middle, the distance, the direction, how far from above, and how much farther the simple models are.
+    let views: [(&str, f32, f32, f32, f32, f32, f32, f32); 23] = [
+        ("rat_front", 0.0, 0.0, 0.5, 2.6, 0.6, 0.35, 1.0), ("rat_back", 0.0, 0.0, 0.5, 2.6, 2.6, 0.5, 1.0),
+        ("lean_front", 14.0, 0.0, 0.6, 2.7, 0.75, 0.25, 1.0), ("lean_back", 14.0, 0.0, 0.6, 2.7, 2.3, 0.4, 1.0),
+        ("heavy_front", 28.0, 0.0, 0.7, 3.2, 0.6, 0.3, 1.0), ("heavy_back", 28.0, 0.0, 0.7, 3.2, 2.5, 0.45, 1.0),
+        ("king_front", 42.0, 0.0, 0.9, 3.8, 0.6, 0.25, 1.0), ("king_back", 42.0, 0.0, 0.9, 3.8, 2.4, 0.4, 1.0),
+        ("rat_mid", 0.0, 0.0, 0.5, 2.6, 0.6, 0.35, 0.11), ("lean_mid", 14.0, 0.0, 0.6, 2.7, 0.75, 0.25, 0.11),
+        ("heavy_mid", 28.0, 0.0, 0.7, 3.2, 0.6, 0.3, 0.13), ("king_mid", 42.0, 0.0, 0.9, 3.8, 0.6, 0.25, 0.16),
+        ("rat_far", 0.0, 0.0, 0.5, 2.6, 0.6, 0.35, 0.05), ("king_far", 42.0, 0.0, 0.9, 3.8, 0.6, 0.25, 0.05),
+        ("hero_front", 60.0, -40.0, 1.5, 3.3, 0.45, 0.08, 1.0), ("hero_back", 60.0, -40.0, 1.5, 3.6, 2.7, 0.3, 1.0),
+        ("sword", 60.0 + (g.sim.blade_angle).sin() * g.sim.blades().1, -40.0 + (g.sim.blade_angle).cos() * g.sim.blades().1, 1.0, 2.6, 0.6, 0.5, 1.0),
+        ("hero_face", 60.0, -40.0, 2.1, 1.5, 0.3, 0.05, 1.0),
+        ("rocks", 6.0, -40.0, 0.7, 9.0, 0.5, 0.25, 1.0), ("stone", 18.0, -40.0, 2.4, 9.0, 0.5, 0.05, 1.0), ("gems", 31.0, -40.0, 0.5, 2.6, 0.4, 0.2, 1.0),
+        ("bones", 90.0, -36.0, 6.0, 48.0, 1.0, 0.12, 1.0), ("skull", 90.0, -11.0, 2.4, 15.0, 0.6, 0.15, 1.0),
+    ];
+    for (name, x, z, middle, far, turn, above, detail) in views {
+        let p = unsafe { objc_autoreleasePoolPush() };
+        // The camera is on the side of the sun, or else it would only see shadows.
+        let yaw = turn + PI;
+        let fwd = v3(yaw.sin() * above.cos(), -above.sin(), yaw.cos() * above.cos());
+        let right = fwd.cross(v3(0.0, 1.0, 0.0)).norm();
+        let eye = v3(x, ground(x, z) + middle, z).sub(fwd.mul(far));
+        gfx.detail = detail;
+        gfx.frame(&g.sim, &Camera { eye, fwd, right, up: right.cross(fwd), fov: 0.72 }, &Ui::new(), t, null(), 3.0, 0.0, 0.0);
+        save(gfx, t, w, h, &format!("{}/{}.bmp", dir, name));
+        println!("{}: {} triangles", name, gfx.triangles);
+        unsafe { objc_autoreleasePoolPop(p); }
+    }
+}
+
+/// Measures how long each part of the picture takes, by leaving it out.
+fn times(gfx: &mut Gfx, font: &Font) {
+    let (w, h) = (2560usize, 1600usize);
+    let t = gfx.picture(w, h);
+    for scale in [0.46f32, 0.62, 0.78] {
+        for skip in [0u32, 1, 2, 4, 8, 16, 32, 63] {
+            gfx.scale = scale;
+            gfx.skip = skip;
+            let mut g = Game::new(9);
+            g.keep = false;
+            g.start(1);
+            g.bot = true;
+            g.sim.immortal = true;
+            let mut all: Vec<f32> = Vec::new();
+            for k in 0..150 {
+                let p = unsafe { objc_autoreleasePoolPush() };
+                gfx.ready();
+                g.update(1.0 / 60.0, &NO_KEYS, w as f32, h as f32);
+                g.draw(gfx, font, t, null(), w as f32, h as f32);
+                gfx.finish();
+                if k > 30 { all.push(gfx.last_ms as f32); }
+                unsafe { objc_autoreleasePoolPop(p); }
+            }
+            all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("scale {}, without {}: {} ms", scale, skip, all[all.len() / 2]);
+        }
+    }
+}
+
+/// Runs across the broken ground in eight directions, turning now and then, and prints how far the hero sinks.
+fn footing() {
+    for direction in 0..8usize {
+        let mut g = Game::new(3 + direction as u64);
+        g.keep = false;
+        g.start(0);
+        g.sim.immortal = true;
+        g.sim.world.jump(4);
+        g.sim.world.hold = true;
+        let (mut lowest, mut highest, mut fastest, mut gaps) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+        let (mut before, mut whole, mut path, mut at) = (0.0f32, 0u32, 0.0f32, (g.sim.hero.x, g.sim.hero.z));
+        for frame in 0..60 * 40 {
+            let mut k = NO_KEYS;
+            if g.state == State::Choose { k.card = 1; }
+            let turn = direction as f32 * 0.785 + ((frame / 300) % 3) as f32 * 0.7;
+            k.x = turn.sin();
+            k.z = turn.cos();
+            g.camera();
+            g.update(1.0 / 60.0, &k, 1512.0, 945.0);
+            let h = &g.sim.hero;
+            lowest = lowest.min(h.plate);
+            highest = highest.max(h.plate);
+            fastest = fastest.max((before - h.plate) * 60.0);
+            if math::foothold(h.x, h.z).1 { gaps += 1; }
+            if !math::plates().on { whole += 1; }
+            path += ((h.x - at.0) * (h.x - at.0) + (h.z - at.1) * (h.z - at.1)).sqrt();
+            at = (h.x, h.z);
+            before = h.plate;
+        }
+        println!("direction {}: lowest {} m, highest {} m, sinks at most {} m/s, {} frames over a gap, {} frames with whole ground, {} m run", direction, lowest, highest, fastest, gaps, whole, path);
+    }
+}
+
+/// Counts, while the hero stays on the ground, how many of those near him go around others, are held up, and walk on backs.
+fn crowd(mode: usize) {
+    for (name, still, unarmed) in [("unarmed", true, true), ("plays", false, false)] {
+        let mut g = Game::new(5);
+        g.keep = false;
+        g.start(mode);
+        g.bot = !still;
+        g.sim.immortal = true;
+        g.sim.unarmed = unarmed;
+        g.sim.world.hold = true;
+        g.settle();
+        for frame in 1..60 * 40 + 1 {
+            let mut k = NO_KEYS;
+            if g.state == State::Choose { k.card = 1; }
+            g.camera();
+            g.update(1.0 / 60.0, &k, 1512.0, 945.0);
+            if frame % 240 == 0 {
+                let (near, around, held, backs, highest) = g.sim.crowd();
+                println!("{} {} s: {} within 90 m, {} go around, {} held up, {} on backs, highest {} m, hero {} m up, near {} ms", name, frame / 60, near, around, held, backs, highest, g.sim.hero.fly, g.sim.near_ms);
+            }
+        }
+    }
+}
+
+/// What each part of the picture costs in `mode` and `stage`. Every part is left out of the same pictures in turn.
+fn cost(gfx: &mut Gfx, font: &Font, mode: usize, stage: usize) {
+    let (w, h) = (2560usize, 1600usize);
+    let t = gfx.picture(w, h);
+    gfx.scale = 0.70;
+    let mut g = Game::new(9);
+    g.keep = false;
+    g.start(mode);
+    g.bot = true;
+    g.sim.immortal = true;
+    g.settle();
+    if stage < STAGES { g.sim.world.jump(stage); }
+    g.sim.world.hold = true;
+    g.sim.steady = true;
+    let parts = [("everything", 0u32), ("shadows", 1), ("near creatures", 2), ("grass", 4), ("particles", 8), ("shafts", 16), ("ground", 32), ("far swarm", 64), ("far points", 128), ("far models", 256), ("sky", 512), ("bloom", 1024)];
+    const TRIES: usize = 7;
+    let mut sum = [0.0f32; 12];
+    let (mut cpu, mut near, mut far): (Vec<f32>, f32, f32) = (Vec::new(), 0.0, 0.0);
+    const MOMENTS: usize = 5;
+    for _ in 0..MOMENTS {
+        for _ in 0..100 {
+            let p = unsafe { objc_autoreleasePoolPush() };
+            gfx.skip = 0;
+            gfx.finish();
+            let start = Instant::now();
+            g.update(1.0 / 60.0, &NO_KEYS, w as f32, h as f32);
+            g.draw(gfx, font, t, null(), w as f32, h as f32);
+            cpu.push(start.elapsed().as_secs_f32() * 1000.0);
+            near += g.sim.near_ms;
+            if let Some(o) = &g.sim.horde { far += o.ms; }
+            unsafe { objc_autoreleasePoolPop(p); }
+        }
+        // The least of several tries is the one that no other program has disturbed.
+        let mut least = [1.0e9f32; 12];
+        for _ in 0..TRIES {
+            for (k, part) in parts.iter().enumerate() {
+                let p = unsafe { objc_autoreleasePoolPush() };
+                gfx.skip = part.1;
+                gfx.finish();
+                g.draw(gfx, font, t, null(), w as f32, h as f32);
+                gfx.finish();
+                least[k] = least[k].min(gfx.last_ms as f32);
+                unsafe { objc_autoreleasePoolPop(p); }
+            }
+        }
+        for k in 0..12 { sum[k] += least[k] / MOMENTS as f32; }
+    }
+    cpu.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = cpu.len();
+    println!("mode {}, stage {}: GPU {} ms; CPU {} ms (worst tenth {}), near {}, far {}; {} thousand triangles, {} seen", mode, stage, sum[0], cpu[n / 2], cpu[n * 9 / 10], near / n as f32, far / n as f32, gfx.triangles / 1000, gfx.seen);
+    for k in 1..12 { println!("  {}: {} ms", parts[k].0, sum[0] - sum[k]); }
+    gfx.tell();
+}
+
+/// Plays whole games without pictures, to see how hard they are.
+/// `count` is how many of the four ways to play it tries.
+fn balance(count: usize) {
+    for (name, mode, still) in [("usual, moving", 0, false), ("usual, careless", 0, true), ("10,000, moving", 1, false), ("10,000, careless", 1, true)].into_iter().take(count) {
+        for seed in 1u64..2 {
+            let mut g = Game::new(seed);
+            g.keep = false;
+            g.start(mode);
+            g.bot = !still;
+            let mut next = 0.0f32;
+            let mut line = String::new();
+            for _ in 0..60 * 330 {
+                if g.state == State::Dead { break; }
+                let mut k = NO_KEYS;
+                if g.state == State::Choose { k.card = 1; }
+                // A careless player runs in large circles and looks at nothing.
+                if still { k.x = (g.clock * 0.5).sin(); k.z = (g.clock * 0.5).cos(); }
+                if still && g.sim.hero.charge >= 1.0 { k.burst = true; }
+                g.camera();
+                g.update(1.0 / 60.0, &k, 1512.0, 945.0);
+                if g.sim.time >= next {
+                    line = format!("{} | {}s L{} hp{} n{} k{}", line, next as u32, g.sim.level, g.sim.hero.hp as i32, g.sim.enemies.len(), g.sim.kills);
+                    next += 30.0;
+                }
+            }
+            println!("{}, {}: lived {} s, level {}, {} kills{}", name, seed, g.sim.time as u32, g.sim.level, g.sim.kills, line);
+        }
+    }
+}
+
+struct Window { app: Id, window: Id, view: Id, layer: Id, mode: Id }
+
+fn menu_item(menu: Id, title: &str, action: &str, key: &str) {
+    let i = m3(m0(class("NSMenuItem\0"), "alloc\0"), "initWithTitle:action:keyEquivalent:\0", text(title), sel(action) as Id, text(key));
+    m1(menu, "addItem:\0", i);
+}
+
+impl Window {
+    fn new(device: Id) -> Window {
+        let app = m0(class("NSApplication\0"), "sharedApplication\0");
+        mu(app, "setActivationPolicy:\0", 0);
+        let bar = m0(class("NSMenu\0"), "new\0");
+        let item = m0(class("NSMenuItem\0"), "new\0");
+        let menu = m0(class("NSMenu\0"), "new\0");
+        menu_item(menu, "Full Screen", "toggleFullScreen:\0", "f");
+        menu_item(menu, "Quit RATTLED", "terminate:\0", "q");
+        m1(item, "setSubmenu:\0", menu);
+        m1(bar, "addItem:\0", item);
+        m1(app, "setMainMenu:\0", bar);
+
+        // As large as the screen allows, with the picture under the title bar.
+        let screen = grect(m0(class("NSScreen\0"), "mainScreen\0"), "visibleFrame\0");
+        let w = (screen.w * 0.94).min(screen.h * 0.94 * 1.6);
+        let window = new_window(Rect { x: 0.0, y: 0.0, w, h: w / 1.6 }, 15 | 32768);
+        m1(window, "setTitle:\0", text("RATTLED"));
+        mu(window, "setTitleVisibility:\0", 1);
+        mb(window, "setTitlebarAppearsTransparent:\0", true);
+        mb(window, "setReleasedWhenClosed:\0", false);
+        mu(window, "setCollectionBehavior:\0", 128);
+        msize(window, "setContentMinSize:\0", Size { w: 800.0, h: 500.0 });
+        mb(window, "setAcceptsMouseMovedEvents:\0", true);
+        let layer = m0(class("CAMetalLayer\0"), "layer\0");
+        m1(layer, "setDevice:\0", device);
+        mb(layer, "setFramebufferOnly:\0", true);
+        let view = m0(window, "contentView\0");
+        m1(view, "setLayer:\0", layer);
+        mb(view, "setWantsLayer:\0", true);
+        m0(window, "center\0");
+        m1(window, "makeKeyAndOrderFront:\0", null());
+        m0(app, "finishLaunching\0");
+        mb(app, "activateIgnoringOtherApps:\0", true);
+        Window { app, window, view, layer, mode: m0(text("kCFRunLoopDefaultMode"), "retain\0") }
+    }
+
+    /// The size of the picture in pixels, and the pixels of one point.
+    fn size(&self) -> (f32, f32, f64) {
+        let b = grect(self.view, "bounds\0");
+        let k = gf(self.window, "backingScaleFactor\0");
+        (((b.w * k) as usize).max(2) as f32, ((b.h * k) as usize).max(2) as f32, k)
+    }
+}
+
+struct Held { down: [bool; 128], shift: bool, drag: f32, tilt: f32, zoom: f32 }
+
+/// Reads what happened since the last frame. Gives true if the game has to go to or leave the full screen.
+fn read_keys(win: &Window, held: &mut Held, mute: &mut bool, hud: &mut bool) -> Keys {
+    let mut k = NO_KEYS;
+    let (_, h, scale) = win.size();
+    let place = |e: Id| { let p = gpoint(e, "locationInWindow\0"); ((p.x * scale) as f32, h - (p.y * scale) as f32) };
+    held.drag = 0.0;
+    held.tilt = 0.0;
+    held.zoom = 0.0;
+    loop {
+        let e = poll_event(win.app, win.mode);
+        if e.is_null() { break; }
+        let kind = gu(e, "type\0");
+        let command = gu(e, "modifierFlags\0") & (1 << 20) != 0;
+        if (kind == 10 || kind == 11) && !command {
+            let code = gu16(e, "keyCode\0") as usize;
+            let fresh = kind == 10 && !gb(e, "isARepeat\0");
+            if code < 128 { held.down[code] = kind == 10; }
+            if fresh {
+                match code {
+                    36 | 76 => k.enter = true,
+                    49 => k.burst = true,
+                    53 => k.escape = true,
+                    21 => k.card = 4,
+                    18 => k.card = 1,
+                    19 => k.card = 2,
+                    20 => k.card = 3,
+                    3 => { m1(win.window, "toggleFullScreen:\0", null()); }
+                    46 => *mute = !*mute,
+                    4 => *hud = !*hud,
+                    _ => {}
+                }
+            }
+            // The game has taken the key. AppKit would only beep.
+            continue;
+        }
+        if kind == 12 {
+            let now = gu(e, "modifierFlags\0") & (1 << 17) != 0;
+            if now && !held.shift { k.dash = true; }
+            held.shift = now;
+        }
+        if kind == 1 && gb(win.window, "isKeyWindow\0") {
+            let p = place(e);
+            // The top strip belongs to the title bar.
+            if p.1 > 30.0 * scale as f32 { k.click = Some(p); }
+        }
+        // The wheel, two fingers, or a pinch move the camera.
+        if kind == 22 { held.zoom += gf(e, "scrollingDeltaY\0") as f32 * if gb(e, "hasPreciseScrollingDeltas\0") { 0.004 } else { 0.09 }; }
+        if kind == 30 { held.zoom += gf(e, "magnification\0") as f32 * 1.3; }
+        if kind == 6 || kind == 7 { held.drag += gf(e, "deltaX\0") as f32 * 0.005; held.tilt += gf(e, "deltaY\0") as f32 * 0.004; }
+        m1(win.app, "sendEvent:\0", e);
+    }
+    let p = gpoint(win.window, "mouseLocationOutsideOfEventStream\0");
+    k.mouse = ((p.x * scale) as f32, h - (p.y * scale) as f32);
+    let on = |a: usize, b: usize| if held.down[a] || held.down[b] { 1.0f32 } else { 0.0 };
+    k.x = on(2, 124) - on(0, 123);
+    k.z = on(13, 126) - on(1, 125);
+    k.turn = on(12, 12) - on(14, 14);
+    k.drag = -held.drag;
+    k.tilt = held.tilt;
+    k.fly = held.shift;
+    k.zoom = held.zoom + 0.022 * (on(24, 69) - on(27, 78));
+    k
+}
+
+/// The memory that macOS counts for the game, the most it ever was, and the seconds of processor time so far.
+fn usage() -> (f32, f32, f32) {
+    let mut v = [0u64; 64];
+    // 4 is RUSAGE_INFO_V4. The first two numbers are an id, and times are in ticks of 125/3 ns on Apple's processors.
+    if unsafe { proc_pid_rusage(std::process::id() as i32, 4, v.as_mut_ptr()) } != 0 { return (0.0, 0.0, 0.0); }
+    let mb = 1.0 / 1_048_576.0;
+    (v[9] as f32 * mb, v[30] as f32 * mb, ((v[2] + v[3]) as f64 * 125.0 / 3.0 / 1.0e9) as f32)
+}
+
+/// `report` goes through all stages and prints one line with the averages. Else `bot` is for how many seconds the game plays by itself. It is 0 for a game that a person plays.
+fn play(gfx: &mut Gfx, font: &Font, bot: f32, mode: usize, stage: usize, report: bool, film: &str) {
+    let win = Window::new(gfx.device);
+    let mut track = if film.is_empty() { None } else { Some(film::Track::new()) };
+    if track.is_some() {
+        // The window gets the shape of the trailer, and nothing around it.
+        mu(win.window, "setStyleMask:\0", 0);
+        msize(win.window, "setContentSize:\0", Size { w: 1280.0, h: 720.0 });
+        m0(win.window, "center\0");
+        m1(win.window, "makeKeyAndOrderFront:\0", null());
+    }
+    let wishes = audio::start();
+    let mut game = Game::new(std::process::id() as u64 + 17);
+    if bot > 0.0 {
+        game.bot = true;
+        if mode < MODES { game.start(mode); }
+        if stage < STAGES { game.sim.world.jump(stage); game.sim.world.hold = true; }
+        if report { game.sim.world.jump(0); game.sim.world.hold = true; }
+        if stage < STAGES || report { game.settle(); game.sim.steady = true; }
+        game.sim.immortal = true;
+    }
+    let mut times: Vec<f32> = Vec::new();
+    let mut sum = [0.0f32; 5];
+    let mut worst = [1.0e9f32; STAGES];
+    let mut held = Held { down: [false; 128], shift: false, drag: 0.0, tilt: 0.0, zoom: 0.0 };
+    let mut mute = bot > 0.0;
+    let (mut frames, mut slowest, mut work, mut since) = (0u32, 0.0f32, 0.0f32, Instant::now());
+    let (mut last, start) = (Instant::now(), Instant::now());
+    if track.is_some() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        if let Ok(t) = now { println!("START {:.3}", t.as_secs_f64()); }
+    }
+    let mut settle = 0.0f32;
+    let mut size = (0.0f32, 0.0f32);
+    loop {
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        let mut hud = game.show_hud;
+        let keys = read_keys(&win, &mut held, &mut mute, &mut hud);
+        game.show_hud = hud;
+        if !gb(win.window, "isVisible\0") && !gb(win.window, "isMiniaturized\0") { return; }
+        if bot == 0.0 && !gb(win.app, "isActive\0") {
+            held = Held { down: [false; 128], shift: false, drag: 0.0, tilt: 0.0, zoom: 0.0 };
+            if game.state == State::Play { game.state = State::Paused; }
+        }
+        let (w, h, k) = win.size();
+        if size != (w, h) {
+            size = (w, h);
+            mf(win.layer, "setContentsScale:\0", k);
+            msize(win.layer, "setDrawableSize:\0", Size { w: w as f64, h: h as f64 });
+        }
+        let drawable = m0(win.layer, "nextDrawable\0");
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32();
+        last = now;
+        if dt > slowest { slowest = dt; }
+        gfx.ready();
+        let played = start.elapsed().as_secs_f32();
+        if report {
+            let next = ((played / bot * STAGES as f32) as usize).min(STAGES - 1);
+            if next != game.sim.world.stage { game.sim.world.enter(next); }
+        }
+        game.update(dt.min(0.034), &keys, w, h);
+        if let Ok(mut o) = wishes.lock() {
+            let (a, b) = (&mut o.sounds, &game.sounds);
+            a.zap += b.zap; a.boom += b.boom; a.kill += b.kill; a.gem += b.gem; a.hurt += b.hurt;
+            a.level += b.level; a.burst += b.burst; a.dash += b.dash; a.lance += b.lance;
+            o.heat = game.heat();
+            o.muffle = game.muffle();
+            o.mute = mute;
+        }
+        if let Some(t) = &mut track { t.go(&game.sounds, game.muffle(), start.elapsed().as_secs_f32()); }
+        game.sounds = NO_SOUNDS;
+        if !drawable.is_null() {
+            game.draw(gfx, font, m0(drawable, "texture\0"), drawable, w, h);
+            frames += 1;
+            work += now.elapsed().as_secs_f32();
+            // The first two seconds only fill the memory.
+            if report && played > 2.0 {
+                times.push(dt);
+                sum[0] += now.elapsed().as_secs_f32(); sum[1] += gfx.gpu_ms as f32; sum[2] += gfx.scale; sum[3] += gfx.triangles as f32; sum[4] += gfx.seen as f32;
+            }
+        }
+        // The picture gets fewer pixels if the graphics processor is late, and more if it has time left.
+        settle += dt;
+        if settle > if gfx.gpu_ms > 17.0 { 0.1 } else if gfx.gpu_ms > 15.5 { 0.2 } else { 0.5 } {
+            settle = 0.0;
+            let ms = gfx.gpu_ms as f32;
+            let most = (2200.0 / w).min(1.0);
+            let sharp = (1800.0 / w).min(1.0);
+            let least = (1300.0 / w).min(1.0);
+            // Rough models in the distance are harder to see than a blurred picture, so they come first.
+            if ms > 17.0 {
+                // Pictures are being missed, as when the flood comes in: everything gives way at once.
+                gfx.detail = (gfx.detail * 0.7).max(0.4);
+                gfx.scale = (gfx.scale * (12.5 / ms).sqrt().max(0.75)).max(least);
+            } else if ms > 14.0 {
+                let slower = (12.5 / ms).sqrt().max(0.85);
+                if gfx.scale > sharp { gfx.scale = (gfx.scale * slower).max(sharp); }
+                else if gfx.detail > 0.4 { gfx.detail = (gfx.detail * 0.85).max(0.4); }
+                else { gfx.scale = (gfx.scale * slower).max(least); }
+            } else if ms < 11.5 {
+                if gfx.scale < sharp { gfx.scale = (gfx.scale * 1.06).min(sharp); }
+                else if gfx.detail < 1.0 { gfx.detail = (gfx.detail * 1.06).min(1.0); }
+                else { gfx.scale = (gfx.scale * 1.06).min(most); }
+            }
+        }
+        let t = since.elapsed().as_secs_f32();
+        if t > 0.5 {
+            game.fps = frames as f32 / t;
+            if report && start.elapsed().as_secs_f32() > 2.0 { let k = game.sim.world.stage; worst[k] = worst[k].min(game.fps); }
+            if bot > 0.0 {
+                println!("{} s, stage {}: {} FPS, slowest {} ms, CPU {} ms, GPU {} ms, scale {}, detail {}, {} thousand triangles, {} seen, {} corpses, {} kills, near {} ms, far {} ms, {} on a pile, hero {} m up",
+                    start.elapsed().as_secs(), game.sim.world.stage, game.fps as u32, (slowest * 1000.0) as u32, work * 1000.0 / frames.max(1) as f32, gfx.gpu_ms as f32, gfx.scale, gfx.detail,
+                    gfx.triangles / 1000, gfx.seen, game.sim.corpses.len(), game.sim.kills, game.sim.near_ms, match &game.sim.horde { Some(o) => o.ms, None => 0.0 }, game.sim.enemies.iter().filter(|e| e.on_pile).count(), game.sim.hero.fly);
+            }
+            frames = 0; slowest = 0.0; work = 0.0;
+            since = Instant::now();
+        }
+        unsafe { objc_autoreleasePoolPop(pool); }
+        if bot > 0.0 && start.elapsed().as_secs_f32() > bot {
+            if let Some(t) = &track { t.save(film); }
+            if report {
+                let n = times.len().max(1) as f32;
+                let all: f32 = times.iter().sum();
+                times.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                let slow = (times.len() / 100).max(1);
+                let low: f32 = times.iter().take(slow).sum::<f32>() / slow as f32;
+                let (now_mb, most_mb, busy) = usage();
+                let own = match &game.sim.horde { Some(o) => o.bytes() as f32 / 1_048_576.0, None => 0.0 };
+                println!("REPORT {} {:.1} {:.1} {:.1} {:.1} {:.0} {:.0} {:.0} {:.0} {:.1} {:.2} {:.1} {:.0} {}x{} {:?}",
+                    game.sim.count(), n / all, 1.0 / low, sum[0] * 1000.0 / n, sum[1] / n, now_mb, most_mb, gu(gfx.device, "currentAllocatedSize\0") as f32 / 1_048_576.0, own,
+                    busy / start.elapsed().as_secs_f32(), sum[2] / n, sum[3] / n / 1.0e6, sum[4] / n, w, h, worst);
+            }
+            return;
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let what = if args.len() > 2 { args[1].as_str() } else { "" };
+    if what == "--wav" { audio::test(&args[2]); return; }
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let device = unsafe { MTLCreateSystemDefaultDevice() };
+    if device.is_null() { eprintln!("RATTLED: this Mac has no Metal"); return; }
+    let font = Font::new();
+    let mut gfx = Gfx::new(device, &font);
+    let number = |k: usize, other: usize| if args.len() > k { args[k].parse().unwrap_or(other) } else { other };
+    match what {
+        "--stages" => stages(&mut gfx, &font, &args[2], number(3, 2), number(4, STAGES), false),
+        "--turns" => stages(&mut gfx, &font, &args[2], number(3, 2), number(4, STAGES), true),
+        "--flight" => flight(&mut gfx, &font, &args[2], number(3, 3), number(4, STAGES)),
+        "--angles" => angles(&mut gfx, &font, &args[2], number(3, 0), number(4, STAGES)),
+        "--opening" => opening(&mut gfx, &font, &args[2], number(3, 0)),
+        "--shot" => pictures(&mut gfx, &font, &args[2]),
+        "--models" => models(&mut gfx, &args[2]),
+        "--film" => { if args.len() > 6 { film::shoot(&mut gfx, &font, &args[2], &args[3], number(4, 1920), number(5, 1080), number(6, 1) as i32); } }
+        "--balance" => balance(args[2].parse().unwrap_or(4)),
+        "--footing" => footing(),
+        "--crowd" => crowd(number(2, 3)),
+        "--cost" => cost(&mut gfx, &font, number(2, 3), number(3, STAGES)),
+        "--time" => times(&mut gfx, &font),
+        "--bot" => play(&mut gfx, &font, args[2].parse().unwrap_or(10.0), number(3, 0), number(4, STAGES), false, ""),
+        "--score" => audio::score(&args[2]),
+        "--report" => play(&mut gfx, &font, args[2].parse().unwrap_or(48.0), number(3, 0), STAGES, true, if args.len() > 4 { &args[4] } else { "" }),
+        _ => play(&mut gfx, &font, 0.0, 0, STAGES, false, ""),
+    }
+    unsafe { objc_autoreleasePoolPop(pool); }
+}

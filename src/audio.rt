@@ -1,0 +1,458 @@
+//! The music and the sounds. All of it is made from sines and noise while the game runs.
+
+use crate::math::*;
+use crate::objc::*;
+use crate::sim::Sounds;
+use std::sync::{Arc, Mutex};
+
+pub const RATE: f32 = 44100.0;
+pub const BLOCK: usize = 512;
+const BUFFERS: usize = 5;
+
+pub const NO_SOUNDS: Sounds = Sounds { zap: 0, boom: 0, kill: 0, gem: 0, hurt: 0, level: 0, burst: 0, dash: 0, lance: 0 };
+
+/// What the game tells the sound thread.
+pub struct Wishes {
+    pub sounds: Sounds,
+    /// How wild the music is, from 0 to 1.
+    pub heat: f32,
+    /// How much the sound is muffled, from 0 to 1.
+    pub muffle: f32,
+    pub mute: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum What { Zap, Boom, Kill, Gem, Hurt, Level, Burst, Dash, Lance }
+
+#[derive(Clone, Copy)]
+struct Voice { what: What, t: f32, end: f32, gain: f32, pan: f32, pitch: f32, a: f32, b: f32, low: f32, low2: f32 }
+
+/// A comb or an all-pass filter of the reverb.
+struct Delay { line: Vec<f32>, at: usize, low: f32 }
+
+impl Delay {
+    fn new(n: usize) -> Delay { Delay { line: vec![0.0; n], at: 0, low: 0.0 } }
+    fn comb(&mut self, x: f32) -> f32 {
+        let y = self.line[self.at];
+        self.low += (y - self.low) * 0.55;
+        self.line[self.at] = x + self.low * 0.86;
+        self.at += 1;
+        if self.at == self.line.len() { self.at = 0; }
+        y
+    }
+    fn pass(&mut self, x: f32) -> f32 {
+        let y = self.line[self.at];
+        let v = x + y * 0.5;
+        self.line[self.at] = v;
+        self.at += 1;
+        if self.at == self.line.len() { self.at = 0; }
+        y - v * 0.5
+    }
+}
+
+struct Pluck { f: f32, t: f32, ph: f32, pan: f32, low: f32 }
+
+pub struct Synth {
+    voices: Vec<Voice>, rng: Rng,
+    left: Vec<Delay>, right: Vec<Delay>,
+    /// Time inside one step of the music, and the number of the step.
+    beat: f32, step: usize,
+    heat: f32, muffle: f32, volume: f32,
+    pad: [f32; 6], pad_l: f32, pad_r: f32, slow: f32,
+    bass: f32, bass_low: f32,
+    kick: f32, kick_ph: f32, snare: f32, hat: f32, hat_low: f32, snare_low: f32,
+    plucks: Vec<Pluck>, echo: Vec<f32>, echo_at: usize,
+    out_l: f32, out_r: f32, duck: f32,
+    gem_run: u32, gem_wait: f32,
+    /// How loud the music is. The trailer has music of its own, so it takes only the effects.
+    pub tune: f32,
+}
+
+fn note(n: f32) -> f32 { 440.0 * ((n - 69.0) / 12.0).exp2() }
+/// How far a one-pole filter moves in one sample.
+fn cut(f: f32) -> f32 { 1.0 - (-TAU * f / RATE).exp() }
+fn saw(ph: f32) -> f32 { ph * 2.0 - 1.0 }
+fn ahead(ph: &mut f32, f: f32) -> f32 { *ph += f / RATE; if *ph >= 1.0 { *ph -= 1.0; } *ph }
+
+const ROOTS: [f32; 8] = [38.0, 38.0, 34.0, 34.0, 31.0, 31.0, 36.0, 33.0];
+/// The third of each chord above its root.
+const THIRDS: [f32; 8] = [3.0, 3.0, 4.0, 4.0, 3.0, 3.0, 4.0, 4.0];
+const RUN: [usize; 16] = [0, 2, 1, 3, 2, 4, 3, 5, 4, 3, 5, 2, 3, 1, 2, 0];
+const CLIMB: [f32; 10] = [0.0, 3.0, 5.0, 7.0, 10.0, 12.0, 15.0, 17.0, 19.0, 22.0];
+
+impl Synth {
+    pub fn new() -> Synth {
+        let mut left: Vec<Delay> = Vec::new();
+        let mut right: Vec<Delay> = Vec::new();
+        for n in [1557usize, 1617, 1491, 1422, 225, 556] { left.push(Delay::new(n)); right.push(Delay::new(n + 23)); }
+        Synth {
+            voices: Vec::new(), rng: Rng::new(77), left, right, beat: 0.0, step: 0, heat: 0.0, muffle: 0.0, volume: 0.0,
+            pad: [0.0, 0.31, 0.62, 0.17, 0.48, 0.83], pad_l: 0.0, pad_r: 0.0, slow: 0.0, bass: 0.0, bass_low: 0.0,
+            kick: 9.0, kick_ph: 0.0, snare: 9.0, hat: 9.0, hat_low: 0.0, snare_low: 0.0,
+            plucks: Vec::new(), echo: vec![0.0; 16536 * 2], echo_at: 0, out_l: 0.0, out_r: 0.0, duck: 0.0, gem_run: 0, gem_wait: 0.0, tune: 1.0,
+        }
+    }
+
+    fn start(&mut self, what: What, gain: f32, pitch: f32, end: f32) {
+        let mut same = 0;
+        for v in self.voices.iter() { if v.what == what { same += 1; } }
+        if same >= 5 || self.voices.len() >= 26 { return; }
+        let pan = if what == What::Burst || what == What::Level { 0.0 } else { self.rng.range(-0.65, 0.65) };
+        self.voices.push(Voice { what, t: 0.0, end, gain, pan, pitch, a: 0.0, b: 0.0, low: 0.0, low2: 0.0 });
+    }
+
+    /// Starts the sounds that the game asked for.
+    #[inline(never)]
+    fn take(&mut self, s: &Sounds) {
+        self.gem_wait -= BLOCK as f32 / RATE;
+        if self.gem_wait < -0.6 { self.gem_run = 0; }
+        let p = self.rng.range(0.85, 1.2);
+        if s.zap > 0 { self.start(What::Zap, 0.20, p, 0.30); }
+        if s.boom > 0 { self.start(What::Boom, 0.42, p, 1.3); }
+        if s.kill > 0 { self.start(What::Kill, 0.10 + 0.012 * s.kill.min(8) as f32, p, 0.16); }
+        if s.gem > 0 && self.gem_wait <= 0.0 {
+            let k = self.gem_run.min(9) as usize;
+            self.start(What::Gem, 0.075, (CLIMB[k] / 12.0).exp2(), 0.45);
+            self.gem_run += 1;
+            self.gem_wait = 0.055;
+        }
+        if s.hurt > 0 { self.start(What::Hurt, 0.42, p, 0.4); }
+        if s.level > 0 { self.start(What::Level, 0.20, 1.0, 2.2); }
+        if s.burst > 0 { self.start(What::Burst, 0.95, 1.0, 4.2); }
+        if s.dash > 0 { self.start(What::Dash, 0.30, p, 0.32); }
+        if s.lance > 0 { self.start(What::Lance, 0.34, p, 1.1); }
+    }
+
+    #[inline(never)]
+    fn sample(v: &mut Voice, noise: f32) -> f32 {
+        let t = v.t;
+        let y = match v.what {
+            What::Zap => {
+                let f = (2600.0 * (-t * 16.0).exp() + 240.0) * v.pitch;
+                ahead(&mut v.a, f);
+                v.low += (noise - v.low) * 0.45;
+                ((v.a + noise * 0.16) * TAU).sin() * (-t * 17.0).exp() + (noise - v.low) * (-t * 26.0).exp() * 0.8
+            }
+            What::Boom => {
+                ahead(&mut v.a, (36.0 + 95.0 * (-t * 15.0).exp()) * v.pitch);
+                v.low += (noise - v.low) * cut(3200.0 * (-t * 7.0).exp() + 90.0);
+                v.low2 += (v.low - v.low2) * cut(3200.0 * (-t * 7.0).exp() + 90.0);
+                ((v.a * TAU).sin() * (-t * 4.6).exp() * 1.5 + v.low2 * (-t * 4.0).exp() * 3.4).tanh()
+            }
+            What::Kill => {
+                ahead(&mut v.a, 520.0 * v.pitch * (-t * 12.0).exp());
+                v.low += (noise - v.low) * cut(2600.0 * v.pitch);
+                (v.low * 1.7 + (v.a * TAU).sin() * 0.7) * (-t * 34.0).exp()
+            }
+            What::Gem => {
+                ahead(&mut v.a, 587.33 * v.pitch);
+                ahead(&mut v.b, 587.33 * v.pitch * 2.756);
+                ((v.a * TAU).sin() + 0.35 * (v.b * TAU).sin() * (-t * 14.0).exp()) * (-t * 9.0).exp()
+            }
+            What::Hurt => {
+                ahead(&mut v.a, (70.0 + 70.0 * (-t * 9.0).exp()) * v.pitch);
+                v.low += (noise - v.low) * cut(700.0);
+                ((v.a * TAU).sin() * 2.4 + v.low * 2.2).tanh() * (-t * 9.0).exp()
+            }
+            What::Level => {
+                let mut y = 0.0;
+                for k in 0..6 {
+                    let s = t - k as f32 * 0.075;
+                    if s < 0.0 { break; }
+                    let f = note([62.0, 69.0, 74.0, 77.0, 81.0, 86.0][k]);
+                    y += ((s * f).fract() * TAU).sin() * (-s * 3.2).exp() + 0.25 * ((s * f * 2.0).fract() * TAU).sin() * (-s * 7.0).exp();
+                }
+                y * 0.42
+            }
+            What::Burst => {
+                ahead(&mut v.a, 27.0 + 130.0 * (-t * 5.0).exp());
+                let c = cut(9000.0 * (-t * 2.6).exp() + 70.0);
+                v.low += (noise - v.low) * c;
+                v.low2 += (v.low - v.low2) * c;
+                let mut y = ((v.a * TAU).sin() * (-t * 1.3).exp() * 2.0 + v.low2 * (-t * 1.7).exp() * 2.8).tanh() * 0.85;
+                // A high chord hangs in the air after it.
+                for f in [1174.66f32, 1396.91, 1760.0, 2349.3] { y += ((t * f).fract() * TAU).sin() * 0.035 * (-t * 1.1).exp() * (1.0 + (t * 40.0).sin() * 0.4); }
+                y
+            }
+            What::Dash => {
+                let f = 500.0 + 5200.0 * t;
+                v.low += (noise - v.low) * cut(f * 1.6);
+                v.low2 += (v.low - v.low2) * cut(f * 0.6);
+                (v.low - v.low2) * (PI * (t / v.end).min(1.0)).sin() * 1.6
+            }
+            What::Lance => {
+                ahead(&mut v.a, (2100.0 * (-t * 9.0).exp() + 48.0) * v.pitch);
+                v.low += (saw(v.a) * 0.6 + noise * 0.7 - v.low) * cut(4200.0 * (-t * 5.0).exp() + 80.0);
+                (v.low * 2.0 * (-t * 4.4).exp() + (v.a * TAU).sin() * (-t * 5.0).exp()).tanh()
+            }
+        };
+        v.t += 1.0 / RATE;
+        // The end fades, so that nothing clicks.
+        y * v.gain * ((v.end - t) * 40.0).clamp(0.0, 1.0)
+    }
+
+    /// One step of the music: which drums and notes start.
+    #[inline(never)]
+    fn next_step(&mut self) {
+        let bar = self.step / 16 % 8;
+        let k = self.step % 16;
+        let h = self.heat;
+        let drum = if h < 0.45 { k == 0 || k == 6 || k == 8 } else { k % 4 == 0 || (h > 0.75 && k == 14) };
+        if h > 0.12 && drum { self.kick = 0.0; self.kick_ph = 0.0; }
+        if h > 0.55 && (k == 4 || k == 12) { self.snare = 0.0; }
+        if h > 0.38 && (k % 2 == 0 || (h > 0.7 && k % 4 == 3)) { self.hat = 0.0; }
+        if h > 0.25 && (h > 0.6 || k % 2 == 0) {
+            let chord = [0.0, 7.0, 12.0, 12.0 + THIRDS[bar], 19.0, 24.0];
+            let n = ROOTS[bar] + 24.0 + chord[RUN[(k + bar * 5) % 16]];
+            let pan = if k % 4 < 2 { -0.5 } else { 0.5 };
+            if self.plucks.len() > 6 { self.plucks.remove(0); }
+            self.plucks.push(Pluck { f: note(n), t: 0.0, ph: 0.0, pan, low: 0.0 });
+        }
+        self.step += 1;
+    }
+
+    #[inline(never)]
+    fn music(&mut self, noise: f32) -> (f32, f32, f32) {
+        let length = RATE * 60.0 / 116.0 / 4.0;
+        self.beat += 1.0;
+        if self.beat >= length { self.beat -= length; self.next_step(); }
+        let bar = (self.step.max(1) - 1) / 16 % 8;
+        let root = ROOTS[bar];
+        // The pad.
+        ahead(&mut self.slow, 0.07);
+        let c = cut(330.0 + 900.0 * self.heat + 160.0 * (self.slow * TAU).sin());
+        let chord = [root + 12.0, root + 19.0, root + 24.0 + THIRDS[bar]];
+        let (mut l, mut r) = (0.0, 0.0);
+        for j in 0..3 {
+            let f = note(chord[j]);
+            l += saw(ahead(&mut self.pad[j], f * 0.9968));
+            r += saw(ahead(&mut self.pad[j + 3], f * 1.0036));
+        }
+        self.pad_l += (l - self.pad_l) * c;
+        self.pad_r += (r - self.pad_r) * c;
+        self.kick += 1.0 / RATE;
+        let pump = 1.0 - 0.65 * (-self.kick * 9.0).exp();
+        let level = 0.085 * pump;
+        let (mut l, mut r) = (self.pad_l * level, self.pad_r * level);
+        // The bass plays off the beat of the drum.
+        let half = (self.step % 2) as f32 * length + self.beat;
+        let env = (1.0 - half / (length * 2.0)).max(0.0);
+        ahead(&mut self.bass, note(root));
+        self.bass_low += (saw(self.bass) - self.bass_low) * cut(120.0 + 1100.0 * self.heat * env);
+        let bass = self.bass_low * 0.30 * (0.25 + 0.75 * env) * pump * (self.heat * 5.0).min(1.0);
+        // The drums.
+        ahead(&mut self.kick_ph, 44.0 + 130.0 * (-self.kick * 34.0).exp());
+        let kick = (self.kick_ph * TAU).sin() * (-self.kick * 8.5).exp() * 0.44;
+        self.snare += 1.0 / RATE;
+        self.snare_low += (noise - self.snare_low) * 0.35;
+        let snare = self.snare_low * (-self.snare * 15.0).exp() * 0.24;
+        self.hat += 1.0 / RATE;
+        self.hat_low += (noise - self.hat_low) * 0.75;
+        let hat = (noise - self.hat_low) * (-self.hat * 55.0).exp() * 0.10;
+        l += bass + kick + snare + hat * 0.7;
+        r += bass + kick + snare + hat;
+        // The run of notes, with an echo.
+        let mut wet = 0.0;
+        for p in self.plucks.iter_mut() {
+            let y = saw(ahead(&mut p.ph, p.f));
+            p.low += (y - p.low) * cut(300.0 + 3600.0 * (-p.t * 11.0).exp() * (0.4 + self.heat));
+            let y = p.low * (-p.t * 6.5).exp() * 0.085;
+            p.t += 1.0 / RATE;
+            l += y * (1.0 - p.pan);
+            r += y * (1.0 + p.pan);
+            wet += y;
+        }
+        let e = self.echo[self.echo_at];
+        self.echo[self.echo_at] = wet + e * 0.45;
+        self.echo_at += 1;
+        if self.echo_at as f32 >= length * 3.0 { self.echo_at = 0; }
+        (l + e * 0.5, r + e * 0.35, (l + r) * 0.10 + e * 0.35)
+    }
+
+    #[inline(never)]
+    pub fn block(&mut self, w: &Wishes, out: &mut [i16]) {
+        self.take(&w.sounds);
+        for k in 0..BLOCK {
+            self.heat += (w.heat - self.heat) * 0.00002;
+            self.muffle += (w.muffle - self.muffle) * 0.0004;
+            self.volume += (if w.mute { 0.0 } else { 1.0 } - self.volume) * 0.0004;
+            let (mut l, mut r, mut wet) = { let n = self.rng.range(-1.0, 1.0); self.music(n) };
+            // Loud sounds push the music down.
+            let quiet = self.tune * (1.0 - 0.6 * self.duck);
+            l *= quiet; r *= quiet; wet *= self.tune;
+            let mut loud = 0.0f32;
+            let n = self.rng.range(-1.0, 1.0);
+            for v in self.voices.iter_mut() {
+                let y = Synth::sample(v, n);
+                l += y * (1.0 - v.pan * 0.6);
+                r += y * (1.0 + v.pan * 0.6);
+                wet += y * if v.what == What::Burst { 0.40 } else { 0.22 };
+                if v.what != What::Kill && v.what != What::Gem { loud = loud.max(y.abs()); }
+            }
+            self.duck = (self.duck * 0.99994).max((loud * 1.3).min(1.0));
+            let (mut a, mut b) = (0.0, 0.0);
+            for j in 0..4 { a += self.left[j].comb(wet * 0.25); b += self.right[j].comb(wet * 0.25); }
+            for j in 4..6 { a = self.left[j].pass(a); b = self.right[j].pass(b); }
+            l += a * 0.55; r += b * 0.55;
+            let c = cut(20000.0 * (0.022f32).powf(self.muffle));
+            self.out_l += (l - self.out_l) * c;
+            self.out_r += (r - self.out_r) * c;
+            out[k * 2] = ((self.out_l * 1.25).tanh() * self.volume * 30000.0) as i16;
+            out[k * 2 + 1] = ((self.out_r * 1.25).tanh() * self.volume * 30000.0) as i16;
+        }
+        self.voices.retain(|v| v.t < v.end);
+    }
+}
+
+/// Plays until the program ends.
+fn play(wishes: Arc<Mutex<Wishes>>) {
+    let mut synth = Synth::new();
+    let mut data: Vec<i16> = vec![0; BLOCK * 2];
+    unsafe {
+        let device = alcOpenDevice(null());
+        if device.is_null() { return; }
+        alcMakeContextCurrent(alcCreateContext(device, null()));
+        let mut source = 0u32;
+        alGenSources(1, &mut source);
+        let mut buffers = [0u32; BUFFERS];
+        alGenBuffers(BUFFERS as i32, buffers.as_mut_ptr());
+        let mut free: Vec<u32> = Vec::new();
+        for b in buffers { free.push(b); }
+        loop {
+            let mut done = 0i32;
+            alGetSourcei(source, 0x1016, &mut done);
+            for _ in 0..done {
+                let mut b = 0u32;
+                alSourceUnqueueBuffers(source, 1, &mut b);
+                free.push(b);
+            }
+            while let Some(b) = free.pop() {
+                let now = match wishes.lock() {
+                    Ok(mut w) => {
+                        let now = Wishes { sounds: w.sounds, heat: w.heat, muffle: w.muffle, mute: w.mute };
+                        w.sounds = NO_SOUNDS;
+                        now
+                    }
+                    Err(_) => return,
+                };
+                synth.block(&now, &mut data);
+                alBufferData(b, 0x1103, data.as_ptr(), (BLOCK * 4) as i32, RATE as i32);
+                alSourceQueueBuffers(source, 1, &b);
+            }
+            let mut state = 0i32;
+            alGetSourcei(source, 0x1010, &mut state);
+            if state != 0x1012 { alSourcePlay(source); }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+}
+
+pub fn start() -> Arc<Mutex<Wishes>> {
+    let w = Arc::new(Mutex::new(Wishes { sounds: NO_SOUNDS, heat: 0.0, muffle: 0.0, mute: false }));
+    let theirs = w.clone();
+    std::thread::spawn(move || play(theirs));
+    w
+}
+
+/// Writes 45 seconds of sound to a file, to be measured: music that grows, and each effect in turn.
+pub fn test(path: &str) {
+    let mut synth = Synth::new();
+    let mut data: Vec<i16> = vec![0; BLOCK * 2];
+    let mut pcm: Vec<i16> = Vec::new();
+    let blocks = (45.0 * RATE) as usize / BLOCK;
+    let start = std::time::Instant::now();
+    for k in 0..blocks {
+        let t = (k * BLOCK) as f32 / RATE;
+        let mut s = NO_SOUNDS;
+        let every = |n: usize| if k % n == 0 { 1u32 } else { 0 };
+        if t > 20.0 && t < 38.0 { s.zap = every(40); s.kill = every(5) * 4; s.gem = every(9); s.boom = every(70); s.lance = every(260); s.hurt = every(190); s.dash = every(310); }
+        if k == (38.0 * RATE) as usize / BLOCK { s.burst = 1; }
+        if k == (16.0 * RATE) as usize / BLOCK { s.level = 1; }
+        let w = Wishes { sounds: s, heat: (t / 30.0).min(1.0), muffle: if t > 38.0 && t < 40.0 { 0.7 } else { 0.0 }, mute: false };
+        synth.block(&w, &mut data);
+        pcm.extend_from_slice(&data);
+    }
+    println!("45 seconds of sound took {} s", start.elapsed().as_secs_f64());
+    write_wav(path, &pcm);
+}
+
+/// The music of the trailer, `SCORE_BARS` long. `film.sh` cuts the shots to these bars.
+pub fn score(path: &str) {
+    const SCORE_BARS: f32 = 32.5;
+    /// The one beat of silence before everything explodes, in bars.
+    const HUSH: f32 = 14.5;
+    // How wild the music is from each bar on.
+    let wild = [(0.0f32, 0.0f32), (2.0, 0.14), (3.5, 0.28), (5.5, 0.42), (7.5, 0.58), (9.5, 0.88), (13.0, 0.06), (HUSH, 0.95), (17.0, 0.8), (18.5, 0.7), (19.5, 0.95), (22.5, 1.0),
+        (27.5, 0.06), (28.0, 0.5), (29.5, 0.12), (31.0, 0.0)];
+    // A deep blow, and how loud it is. Each number comes with one.
+    let blows = [(0.0f32, 0.5f32), (1.0, 0.35), (2.0, 0.85), (3.5, 0.9), (5.5, 0.95), (7.5, 1.0), (9.5, 1.0), (11.5, 0.7), (13.0, 0.6), (13.75, 0.35), (HUSH, 1.0), (16.0, 0.8), (17.0, 0.8), (18.5, 0.7),
+        (19.5, 0.9), (21.0, 0.8), (22.5, 0.95), (24.5, 0.7), (25.5, 0.9), (26.5, 0.8), (28.0, 1.0), (29.0, 0.7), (32.25, 0.9)];
+    // A rush of air that grows until this bar, and how many bars it takes.
+    let rushes = [(2.0f32, 1.0f32), (3.5, 0.5), (5.5, 0.75), (7.5, 0.75), (9.5, 1.5), (14.25, 1.0), (17.0, 0.5), (19.5, 0.75), (22.5, 0.75), (28.0, 1.5)];
+    let bar = RATE * 60.0 / 116.0 * 4.0;
+    let mut synth = Synth::new();
+    synth.volume = 1.0;
+    // The first step starts at once.
+    synth.beat = bar;
+    let mut rng = Rng::new(5);
+    let mut data: Vec<i16> = vec![0; BLOCK * 2];
+    let mut pcm: Vec<i16> = Vec::new();
+    let mut low = [0.0f32; 4];
+    let mut shake = 0.0f32;
+    let mut n = 0usize;
+    while (n as f32) < bar * SCORE_BARS {
+        let now = n as f32 / bar;
+        for (from, heat) in wild { if now + 0.001 >= from { synth.heat = heat; } }
+        let muffle = if now >= 13.0 && now < HUSH { 0.55 } else if now >= 31.0 { 0.6 } else if now < 2.0 { 0.25 } else { 0.0 };
+        synth.block(&Wishes { sounds: NO_SOUNDS, heat: synth.heat, muffle, mute: false }, &mut data);
+        for k in 0..BLOCK {
+            let at = (n + k) as f32 / bar;
+            // Quiet at first and before the end, so that the blows are felt.
+            let mut music = if at < 2.0 { 0.75 } else if at < 13.0 { 0.65 + (at - 2.0) * 0.05 } else if at < HUSH { 0.5 } else if at > 27.5 && at < 28.0 { 0.45 } else { 1.25 };
+            if at > HUSH - 0.25 && at < HUSH { music = (0.5 - (at - HUSH + 0.25) * 45.0).max(0.0); }
+            if at > 28.0 { music = if at < 31.0 { 1.0 } else { 0.4 }; }
+            let noise = rng.range(-1.0, 1.0);
+            let (mut deep, mut air) = (0.0f32, 0.0f32);
+            for (from, loud) in blows {
+                let t = (at - from) * bar / RATE;
+                if t < 0.0 || t > 4.0 { continue; }
+                let ph = 34.0 * t + 90.0 / 14.0 * (1.0 - (-t * 14.0).exp());
+                deep += ((ph * TAU).sin() * (-t * 1.7).exp() * 1.4).tanh() * loud * 0.62;
+                air += (-t * 5.0).exp() * loud * 0.5;
+            }
+            low[0] += (noise - low[0]) * cut(900.0);
+            deep += low[0] * air;
+            // The rush ends all at once, right on the blow.
+            let mut rush = 0.0f32;
+            for (to, long) in rushes {
+                let t = 1.0 - (to - at) / long;
+                if t > 0.0 && t < 1.0 { rush = t; }
+            }
+            shake += (9.0 + 14.0 * rush) / RATE;
+            let c = 300.0 + 7500.0 * rush * rush;
+            low[1] += (noise - low[1]) * cut(c * 1.5);
+            low[2] += (low[1] - low[2]) * cut(c * 0.5);
+            let wind = (low[1] - low[2]) * rush * rush * 0.34 * (0.75 + 0.25 * (shake * TAU).sin());
+            let end = ((SCORE_BARS - 0.02 - at) / 0.15).clamp(0.0, 1.0);
+            for side in 0..2 {
+                let y = data[k * 2 + side] as f32 / 30000.0 * music + deep + if side == 0 { wind } else { wind * 0.86 };
+                pcm.push(((y * 0.9).tanh() * end * 31000.0) as i16);
+            }
+        }
+        n += BLOCK;
+    }
+    write_wav(path, &pcm);
+}
+
+pub fn write_wav(path: &str, pcm: &[i16]) {
+    let size = pcm.len() as u32 * 2;
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(size + 36).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32, 0x0002_0001, RATE as u32, RATE as u32 * 4, 0x0010_0004] { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&size.to_le_bytes());
+    for v in pcm.iter() { out.extend_from_slice(&v.to_le_bytes()); }
+    if std::fs::write(path, &out).is_err() { eprintln!("RATTLED: can't write {}", path); }
+}

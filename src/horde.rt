@@ -1,0 +1,424 @@
+//! The far swarm: up to ten million creatures, each with its own place and speed.
+//!
+//! Nobody looks for neighbours here. The ground is divided into cells, and each cell has one wind: the way to the
+//! hero, the pressure of the crowd, and the pull of water and of the hole in the sky. Every creature then only reads the
+//! wind of its own cell. All cores share the work.
+//!
+//! The list is cut into slices of 625,500. Each frame moves one slice, and the graphics processor moves the others
+//! on along their speeds until it is their turn again.
+
+use crate::crew::Crew;
+use crate::math::*;
+use crate::world::*;
+use std::sync::{Barrier, Mutex};
+
+/// Cells per side. The cells repeat, so that they need not move when the hero does.
+pub const SIDE: usize = 512;
+const MASK: i32 = SIDE as i32 - 1;
+/// How many threads share the work. The main thread moves the near swarm at the same time.
+pub const TEAMS: usize = 9;
+/// From this distance on, not every creature is drawn.
+const THIN: f32 = 260.0;
+/// Fast cores take more pieces than slow ones.
+const PIECES: usize = 45;
+const PIECE: usize = 13_900;
+pub const SLICE: usize = PIECES * PIECE;
+/// The bytes of one creature in the list that the graphics processor reads.
+pub const DRAWN_BYTES: usize = 16;
+const ROWS: usize = 16;
+/// How fast they run toward the hero over free ground, and how many stand on a square metre when nobody can go on.
+const RUN: f32 = 8.0;
+const JAM: f32 = 0.78;
+/// So far from the hero the first row waits until the near swarm has room for it. This is a little less than the
+/// distance from which the near swarm takes them.
+const WAIT: f32 = 74.0;
+/// The height of the backs that they run over. The shaders let only those tumble that are carried higher than this.
+const BACKS: f32 = 0.55;
+
+#[derive(Clone, Copy)]
+pub struct Member {
+    pub x: f32, pub z: f32, pub vx: f32, pub vz: f32,
+    /// The height above the ground.
+    pub hop: f32,
+    /// The kind in the lowest 2 bits, 8 bits of chance, and the step of the legs in the highest 16.
+    pub bits: u32,
+}
+
+/// What one cell does to those who stand in it.
+#[derive(Clone, Copy)]
+struct Wind {
+    x: f32, z: f32,
+    /// The height that a creature is carried to.
+    lift: f32,
+    /// The depth of the great wave.
+    wet: f32,
+    /// How fast speeds follow the wind. Large in water.
+    grip: f32,
+    /// The part of the creatures that dies in a second.
+    doom: f32,
+    /// Which creatures get a real model: 0 draws nothing, 1 all kinds, 2 rams and titans, 3 only titans. The rest are points.
+    shown: u32,
+    /// How fast some of them run over the backs of the others toward the hero, where it is full.
+    rush: f32,
+}
+const CALM: Wind = Wind { x: 0.0, z: 0.0, lift: 0.0, wet: 0.0, grip: 2.5, doom: 0.0, shown: 0, rush: 0.0 };
+
+/// What the camera sees, a bit wider than it is, because a slice stays for a few frames.
+#[derive(Clone, Copy)]
+pub struct Sight {
+    pub eye: V3, pub fwd: V3, pub right: V3, pub up: V3, pub tx: f32, pub ty: f32,
+    pub center: (f32, f32), pub curve: f32,
+    /// How far creatures can be seen, and how far they get a real model.
+    pub reach: f32, pub models: f32,
+}
+
+/// One piece of a slice in the drawn list: where it starts, the models from its front, and the points from its back.
+#[derive(Clone, Copy)]
+pub struct Drawn { pub start: usize, pub fine: usize, pub models: usize, pub end: usize, pub points: usize }
+
+#[derive(Clone, Copy)]
+struct Shift { dt: f32, seed: u32, near: f32, take: usize, giants: bool, radius: f32, hero: (f32, f32), scale: f32, first: usize, count: usize }
+
+pub struct Horde {
+    pub members: Vec<Member>,
+    winds: Vec<Wind>,
+    /// The height of the ground in the middle of each cell, and which cell that was.
+    heights: Vec<(i32, i32, f32)>,
+    /// How many creatures stand in each cell, counted by each thread on its own.
+    counts: Vec<Vec<u16>>,
+    /// What each slice added to the crowd when it was last moved.
+    kept: Vec<Vec<u16>>,
+    crowd: Vec<f32>,
+    pub arrived: Vec<Member>,
+    /// How many lists each slice has.
+    lists: usize,
+    /// The number of creatures that the horde grows to, and the radius of the ground that they stand on now.
+    pub goal: usize, pub radius: f32, pub cell: f32,
+    /// For each slice, when it was last moved, which copy of its list is valid, and what is in it.
+    pub moved: Vec<f64>, pub copy: Vec<usize>, pub drawn: Vec<Vec<Drawn>>,
+    turn: usize, clock: f64, tick: u32,
+    pub dead: usize, pub killed: usize,
+    pub ms: f32,
+}
+
+/// The radius of the ground that `n` creatures cover, around the 80 metres of the near swarm.
+fn radius_of(n: usize) -> f32 { (80.0f32 * 80.0 + n as f32 * 1.42 / PI).sqrt() }
+
+impl Horde {
+    /// It has room for `goal` creatures, and `now` of them come at once.
+    pub fn new(goal: usize, now: usize) -> Horde {
+        let mut counts: Vec<Vec<u16>> = Vec::new();
+        let mut kept: Vec<Vec<u16>> = Vec::new();
+        let slices = goal.div_ceil(SLICE);
+        let cells = if goal > 0 { SIDE * SIDE } else { 0 };
+        for _ in 0..if goal > 0 { TEAMS } else { 0 } { counts.push(vec![0u16; cells]); }
+        for _ in 0..slices { kept.push(vec![0u16; cells]); }
+        let radius = radius_of(now);
+        // A slice's list must stay as it is while the graphics processor may still read it, for up to two frames.
+        // While there is only one slice, it moves in every frame, and needs a list more.
+        let lists = if slices == 0 { 0 } else if now <= SLICE { 3 } else { 2 };
+        let mut drawn: Vec<Vec<Drawn>> = Vec::new();
+        for _ in 0..slices { drawn.push(Vec::new()); }
+        Horde {
+            members: Vec::with_capacity(goal), winds: vec![CALM; cells], heights: vec![(i32::MIN, 0, 0.0); cells], counts, kept, crowd: vec![0.0; cells], arrived: Vec::new(),
+            lists, goal, radius, cell: radius * 2.36 / SIDE as f32,
+            moved: vec![0.0; slices], copy: vec![0; slices], drawn, turn: 0, clock: 0.0, tick: 0, dead: 0, killed: 0, ms: 0.0,
+        }
+    }
+
+    pub fn slices(&self) -> usize { self.drawn.len() }
+    pub fn copies(&self) -> usize { self.lists }
+    pub fn bytes(&self) -> usize { self.slices() * self.copies() * SLICE * DRAWN_BYTES }
+    pub fn age(&self, slice: usize) -> f32 { (self.clock - self.moved[slice]) as f32 }
+
+    /// Puts `n` more creatures on the ground: anywhere at the start, and later at the edge.
+    #[inline(never)]
+    pub fn grow(&mut self, n: usize, hero: (f32, f32), anywhere: bool, rng: &mut Rng) {
+        let n = n.min(self.goal - self.members.len());
+        for _ in 0..n {
+            let (a, u, w) = (rng.range(0.0, TAU), rng.f(), rng.f());
+            let r = if anywhere { (84.0f32 * 84.0 + u * (self.radius * self.radius - 84.0 * 84.0)).sqrt() } else { self.radius * 1.08 + 20.0 + 45.0 * u };
+            let kind = if w < 0.0006 { 3 } else if w < 0.015 { 2 } else if w < 0.14 { 1 } else { 0u32 };
+            self.members.push(Member { x: hero.0 + a.sin() * r, z: hero.1 + a.cos() * r, vx: 0.0, vz: 0.0, hop: 0.0, bits: (rng.next() & 0x7fff_fffc) | kind });
+        }
+    }
+
+    /// The ground that the horde stands on grows with it. The cells that the crowd is counted in grow in steps,
+    /// and then the counting begins anew. Gives true if that has just happened.
+    fn spread(&mut self) -> bool {
+        self.radius = self.radius.max(radius_of(self.members.len()));
+        if self.radius * 2.36 / SIDE as f32 <= self.cell { return false; }
+        self.cell = self.radius * 2.36 * 1.25 / SIDE as f32;
+        for c in self.crowd.iter_mut() { *c = 0.0; }
+        for h in self.heights.iter_mut() { h.0 = i32::MIN; }
+        for k in self.kept.iter_mut() { for c in k.iter_mut() { *c = 0; } }
+        true
+    }
+
+    /// Moves one slice while `beside` runs on this thread. Up to about `take` of those nearer than `near` arrive, titans only if `giants`. `out` is the address of the list that the graphics processor
+    /// reads, or 0, and `crowd_out` the address of the crowd's density, one byte for each cell.
+    #[inline(never)]
+    pub fn step(&mut self, crew: &Crew, dt: f32, field: &Field, sight: &Sight, near: f32, take: usize, giants: bool, out: usize, crowd_out: usize, beside: &mut dyn FnMut()) {
+        self.arrived.clear();
+        self.dead = 0;
+        self.clock += dt as f64;
+        self.tick = self.tick.wrapping_add(1);
+        if self.members.is_empty() || dt <= 0.0 { beside(); return; }
+        let start = std::time::Instant::now();
+        let anew = self.spread();
+        let slices = self.members.len().div_ceil(SLICE);
+        self.turn = (self.turn + 1) % slices;
+        let k = self.turn;
+        let copy = (self.copy[k] + 1) % self.copies();
+        let first = k * SLICE;
+        let count = (self.members.len() - first).min(SLICE);
+        let shift = Shift { dt: ((self.clock - self.moved[k]) as f32).min(0.35), seed: self.tick, near, take: take.div_ceil(PIECES), giants, radius: self.radius, hero: field.hero, scale: 1.0 / self.cell, first, count };
+        let to = if out == 0 { 0 } else { out + (k * self.copies() + copy) * SLICE * DRAWN_BYTES };
+        let job = Job {
+            members: self.members.as_mut_ptr() as usize, winds: self.winds.as_mut_ptr() as usize, heights: self.heights.as_mut_ptr() as usize, crowd: self.crowd.as_mut_ptr() as usize,
+            kept: self.kept[k].as_mut_ptr() as usize, crowd_out, out: to, field: *field, sight: *sight, shift, cell: self.cell,
+            // A quarter of the rows gets new winds in each frame, and all of them when the cells have changed.
+            phase: if anew { 4 } else { self.tick as usize & 3 },
+        };
+        let counts: Vec<usize> = self.counts.iter_mut().map(|c| c.as_mut_ptr() as usize).collect();
+        let (rows, pieces, sums) = (Mutex::new(0usize), Mutex::new(0usize), Mutex::new(0usize));
+        let barrier = Barrier::new(TEAMS);
+        let results: Mutex<Vec<(usize, Drawn, usize, Vec<Member>)>> = Mutex::new(Vec::new());
+        let team_work = |team: usize| {
+            let (job, counts, rows, pieces, sums, barrier, results) = (&job, &counts, &rows, &pieces, &sums, &barrier, &results);
+            while let Some(r) = next(rows, SIDE / ROWS) { fill_winds(job, r * ROWS); }
+            barrier.wait();
+            let mine = unsafe { std::slice::from_raw_parts_mut(counts[team] as *mut u16, SIDE * SIDE) };
+            for c in mine.iter_mut() { *c = 0; }
+            let mut found: Vec<(usize, Drawn, usize, Vec<Member>)> = Vec::new();
+            while let Some(p) = next(pieces, PIECES) {
+                if p * PIECE >= job.shift.count { break; }
+                let mut arrived: Vec<Member> = Vec::new();
+                let (d, dead) = move_piece(job, p, mine, &mut arrived);
+                found.push((p, d, dead, arrived));
+            }
+            if let Ok(mut r) = results.lock() { r.append(&mut found); }
+            barrier.wait();
+            while let Some(r) = next(sums, SIDE / ROWS) { sum_counts(job, counts, r * ROWS); }
+        };
+        crew.run(&team_work, beside);
+        self.drawn[k].clear();
+        if let Ok(r) = results.lock() {
+            for (_, d, dead, arrived) in r.iter() {
+                self.drawn[k].push(*d);
+                self.dead += *dead;
+                self.arrived.extend_from_slice(arrived);
+            }
+        }
+        self.killed += self.dead;
+        self.copy[k] = copy;
+        self.moved[k] = self.clock;
+        self.ms += (start.elapsed().as_secs_f32() * 1000.0 - self.ms) * 0.05;
+    }
+}
+
+/// The addresses that all threads work on. Each thread writes only to its own rows and pieces.
+struct Job {
+    members: usize, winds: usize, heights: usize, crowd: usize, kept: usize, crowd_out: usize, out: usize,
+    field: Field, sight: Sight, shift: Shift, cell: f32, phase: usize,
+}
+
+fn next(counter: &Mutex<usize>, end: usize) -> Option<usize> {
+    match counter.lock() { Ok(mut c) => if *c < end { *c += 1; Some(*c - 1) } else { None }, Err(_) => None }
+}
+
+#[inline(never)]
+fn fill_winds(job: &Job, first: usize) {
+    let (winds, heights) = (job.winds as *mut Wind, job.heights as *mut (i32, i32, f32));
+    let crowd = job.crowd as *const f32;
+    let (cell, hero, s) = (job.cell, job.field.hero, &job.sight);
+    let (hx, hz) = ((hero.0 / cell).floor() as i32, (hero.1 / cell).floor() as i32);
+    let half = SIDE as i32 / 2;
+    let wild = job.field.active();
+    let (area, wide) = (cell * cell, cell * 0.75);
+    let (ky, kx) = ((1.0 + s.ty * s.ty).sqrt(), (1.0 + s.tx * s.tx).sqrt());
+    let edge = job.shift.radius * 1.17;
+    for row in first..first + ROWS {
+        if job.phase < 4 && row & 3 != job.phase { continue; }
+        // The cell with this number that is nearest to the hero.
+        let gz = hz + ((row as i32 - hz + half) & MASK) - half;
+        let z = (gz as f32 + 0.5) * cell;
+        for col in 0..SIDE {
+            let gx = hx + ((col as i32 - hx + half) & MASK) - half;
+            let x = (gx as f32 + 0.5) * cell;
+            let to = unsafe { &mut *winds.add(row * SIDE + col) };
+            let (dx, dz) = (hero.0 - x, hero.1 - z);
+            let d = (dx * dx + dz * dz).sqrt() + 0.01;
+            if d > edge { *to = Wind { x: dx / d * 9.0, z: dz / d * 9.0, ..CALM }; continue; }
+            let (nx, nz) = (dx / d, dz / d);
+            let at = |r: usize, c: usize| unsafe { *crowd.add((r & MASK as usize) * SIDE + (c & MASK as usize)) } / area;
+            let (left, right, below, above) = (at(row, col + SIDE - 1), at(row, col + 1), at(row + SIDE - 1, col), at(row + 1, col));
+            // One cell holds only a few creatures, so how full it is comes from nine.
+            let full = (at(row, col) + left + right + below + above
+                + at(row, col + SIDE - 2) + at(row, col + 2) + at(row + SIDE - 2, col) + at(row + 2, col)) / 9.0;
+            // All press toward the hero. Where it is full they stand, and when the ones in front go on, they run into the gap.
+            let mut inward = 0.2 + RUN * (1.0 - full * full / (JAM * JAM)).max(0.0);
+            if d < WAIT { inward = (d - WAIT).max(-12.0); } else { inward *= ((d - WAIT) / 6.0).min(1.0); }
+            // Their ways bend a little. Before a full place they turn to the side that is emptier.
+            let blocked = ((full - 0.35) / 0.35).clamp(0.0, 1.0);
+            let emptier = ((left - right) * nz - (below - above) * nx).clamp(-1.0, 1.0);
+            let bend = 0.35 * inward.max(0.0) * (x * 0.050).sin() * (z * 0.043).cos() + 3.0 * blocked * emptier;
+            let mut w = Wind { x: nx * inward + nz * bend, z: nz * inward - nx * bend, ..CALM };
+            // Where nobody can go on, some climb up and run over the others, until it is too full even for that.
+            w.rush = 4.5 * ((full - 0.55) / 0.15).clamp(0.0, 1.0) * ((1.0 - full) / 0.15).clamp(0.0, 1.0) * ((d - WAIT) / 6.0).clamp(0.0, 1.0);
+            // Creatures walk away from where it is too full.
+            if full > 0.70 {
+                let k = 7.0 * (full - 0.70).min(1.2) / (full + 0.4);
+                w.x += (left - right) * k;
+                w.z += (below - above) * k;
+            }
+            if wild {
+                let g = job.field.gust(x, z);
+                if g.grip > 0.0 {
+                    let all = w.grip + g.grip;
+                    w.x = (w.x * w.grip + g.x * g.grip) / all;
+                    w.z = (w.z * w.grip + g.z * g.grip) / all;
+                    w.grip = all;
+                    w.lift = g.lift;
+                    w.rush = 0.0;
+                    w.wet = g.wet;
+                    w.doom = g.doom;
+                }
+            }
+            let known = unsafe { &mut *heights.add(row * SIDE + col) };
+            if known.0 != gx || known.1 != gz { *known = (gx, gz, ground_far(x, z)); }
+            let y = known.2 + 0.5;
+            let p = bent(v3(x, y, z), s.center.0, s.center.1, s.curve).sub(s.eye);
+            let far = p.dot(s.fwd);
+            let lift = w.lift.max(w.wet);
+            let r = wide + 2.0 + lift * 0.7;
+            if far > -r && far < s.reach && p.dot(s.right).abs() < far * s.tx + r * kx && (p.dot(s.up) - lift * 0.5).abs() < far * s.ty + r * ky {
+                let far = p.len();
+                w.shown = if far < s.models * 0.5 { 1 } else if far < s.models { 2 } else if far < s.models * 2.0 { 3 } else { 4 };
+            }
+            *to = w;
+        }
+    }
+}
+
+#[inline(never)]
+fn sum_counts(job: &Job, counts: &[usize], first: usize) {
+    let (crowd, kept) = (job.crowd as *mut f32, job.kept as *mut u16);
+    let full = 200.0 / (job.cell * job.cell);
+    for c in first * SIDE..(first + ROWS) * SIDE {
+        unsafe {
+            let mut n = 0u16;
+            for t in counts.iter() { n += *(*t as *const u16).add(c); }
+            let now = *crowd.add(c) + n as f32 - *kept.add(c) as f32;
+            *crowd.add(c) = now;
+            *kept.add(c) = n;
+            if job.crowd_out != 0 { *(job.crowd_out as *mut u8).add(c) = (now * full).clamp(0.0, 255.0) as u8; }
+        }
+    }
+}
+
+/// How much of the wave's speed a creature gets. Most fall behind, so that they are strewn over its whole back.
+pub fn pace_in_water(own: f32) -> f32 { let k = own * 7.31; 0.22 + 0.74 * (k - k.floor()) }
+
+/// How high a creature drifts in water of the depth `wet`. `own` is its own share, from 0 to 1: most hang below the
+/// surface, where one can still see them, and a few are thrown out of it.
+pub fn drift(own: f32, time: f32, wet: f32) -> f32 {
+    let bob = (time * (1.6 + 2.0 * own) + own * 61.0).sin();
+    let sunk = if own > 0.93 { 0.3 - 1.4 * bob } else { 0.9 + 3.6 * (1.0 - own) + 0.5 * bob };
+    (wet - sunk).max(wet * 0.35)
+}
+
+#[inline(never)]
+fn move_piece(job: &Job, piece: usize, counts: &mut [u16], arrived: &mut Vec<Member>) -> (Drawn, usize) {
+    let Shift { dt, seed, near, take, giants, radius, hero, scale, first, count } = job.shift;
+    let from = piece * PIECE;
+    let n = (count - from).min(PIECE);
+    let team = unsafe { std::slice::from_raw_parts_mut((job.members as *mut Member).add(first + from), n) };
+    let winds = unsafe { std::slice::from_raw_parts(job.winds as *const Wind, SIDE * SIDE) };
+    let list = job.out as *mut [u32; 4];
+    let (mut fine, mut front, mut back, mut dead) = (from, from, from + PIECE, 0usize);
+    let mut chance = (seed.wrapping_mul(0x9E37_79B9) ^ (piece as u32 + 1).wrapping_mul(0x85EB_CA6B)) | 1;
+    let near2 = near * near;
+    for m in team.iter_mut() {
+        chance ^= chance << 13; chance ^= chance >> 17; chance ^= chance << 5;
+        // A place beside the creature, by chance, so that the borders of the cells don't show.
+        let jx = (chance & 1023) as f32 * (1.0 / 1024.0) - 0.5;
+        let jz = ((chance >> 10) & 1023) as f32 * (1.0 / 1024.0) - 0.5;
+        // Adding a large number first makes the cut to a whole number round down on both sides of zero.
+        let cx = (m.x * scale + jx + 8192.0) as i32 & MASK;
+        let cz = (m.z * scale + jz + 8192.0) as i32 & MASK;
+        let c = (cz as usize) * SIDE + cx as usize;
+        let w = &winds[c];
+        counts[c] += 1;
+        let own = 0.75 + ((m.bits >> 2) & 255) as f32 * (0.5 / 256.0);
+        let mut k = w.grip * dt / (1.0 + w.grip * dt);
+        let (mut pace_of, mut height) = (own, w.lift * own);
+        if w.wet > 0.0 {
+            if m.bits & 3 == 3 { k *= 0.25; pace_of = 0.4; }
+            else {
+                // Each one drifts at a depth and a speed of its own.
+                let depth = (((m.bits >> 2) & 255) * 97 & 255) as f32 * (1.0 / 256.0);
+                pace_of = pace_in_water(depth);
+                height = height.max(drift(depth, job.field.time, w.wet));
+            }
+        }
+        let (mut to_x, mut to_z) = (w.x * pace_of, w.z * pace_of);
+        // One in four of the small ones climbs.
+        if w.rush > 0.0 && m.bits & 3 < 2 && (m.bits >> 2) & 3 == 0 {
+            let (dx, dz) = (hero.0 - m.x, hero.1 - m.z);
+            let v = w.rush * own / ((dx * dx + dz * dz).sqrt() + 0.01);
+            to_x += dx * v; to_z += dz * v;
+            height = height.max(BACKS);
+        }
+        m.vx += (to_x - m.vx) * k;
+        m.vz += (to_z - m.vz) * k;
+        m.x += m.vx * dt;
+        m.z += m.vz * dt;
+        let before = m.hop;
+        if height > m.hop { m.hop += (height - m.hop) * k; } else if m.hop > 0.0 { m.hop = (m.hop - (7.0 + m.hop * if w.wet > 0.0 { 3.0 } else { 1.0 }) * dt).max(height); }
+        let speed = (m.vx * m.vx + m.vz * m.vz).sqrt();
+        let pace = (dt * (2.0 + speed.min(10.0) * 2.1) * 10430.0) as u32;
+        m.bits = (m.bits & 0xffff) | ((m.bits >> 16).wrapping_add(pace) << 16);
+        let (dx, dz) = (m.x - hero.0, m.z - hero.1);
+        let away = dx * dx + dz * dz;
+        let mut again = false;
+        if w.doom > 0.0 && ((chance >> 8) & 0xffff) as f32 * (1.0 / 65536.0) < w.doom * dt { dead += 1; again = true; }
+        else if away < near2 && arrived.len() < take && (giants || m.bits & 3 != 3) { arrived.push(*m); again = true; }
+        if again {
+            // Another one takes its place, at the far edge, where it can't be seen to appear.
+            let a = (chance >> 4) as f32 * (TAU / 268_435_456.0);
+            m.x = hero.0 + a.sin() * radius * 1.04;
+            m.z = hero.1 + a.cos() * radius * 1.04;
+            m.vx = 0.0; m.vz = 0.0; m.hop = 0.0;
+            continue;
+        }
+        if w.shown == 0 || job.out == 0 { continue; }
+        // Far away fewer are drawn, each a little larger. `dot_v` has the same formula. The rank has nothing to do with the
+        // colour, which also comes from the chance.
+        if away > THIN * THIN && m.bits & 3 < 2 && ((m.bits >> 2 & 127) * 37 & 127) as f32 * away.sqrt() > THIN * 128.0 { continue; }
+        let up = ((m.hop - before) / dt * 0.5).clamp(-31.0, 31.0) as i32 as u32 & 63;
+        let drawn = [
+            m.x.to_bits(), m.z.to_bits(),
+            ((m.vx * 200.0) as i32 as u32 & 0xffff) | ((m.vz * 200.0) as i32 as u32) << 16,
+            (m.hop * 10.0).min(2047.0) as u32 | up << 11 | (m.bits >> 26) << 17 | (m.bits & 0x1ff) << 23,
+        ];
+        // The fine models come first in the list, then the light ones, and the points fill it from its end.
+        // The larger a kind is, the farther away it still gets the better model.
+        let kind = m.bits & 3;
+        unsafe {
+            if w.shown == 1 || kind >= w.shown {
+                *list.add(front) = *list.add(fine);
+                *list.add(fine) = drawn;
+                fine += 1;
+                front += 1;
+            } else if kind + 2 >= w.shown {
+                *list.add(front) = drawn;
+                front += 1;
+            } else {
+                back -= 1;
+                *list.add(back) = drawn;
+            }
+        }
+    }
+    (Drawn { start: from, fine: fine - from, models: front - from, end: from + PIECE, points: from + PIECE - back }, dead)
+}

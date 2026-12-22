@@ -1,0 +1,498 @@
+//! What happens to the world: its six stages, and the disasters that each of them brings.
+//!
+//! No stage starts with a cut. Every number that a stage changes (the light, the air, the ground, the sea) moves from its
+//! old value to its new one while the game goes on.
+
+use crate::math::*;
+
+pub const STAGES: usize = 6;
+pub const STAGE_NAMES: [&str; STAGES] = ["Dusk", "Rain of fire", "The flood", "The sky tears", "The ground breaks", "The world closes"];
+const DUSK: usize = 0;
+pub const ISLANDS: usize = 4;
+/// The way through the stages. The game opens on a green morning, because the first sight has to be a bright one.
+const ORDER: [usize; STAGES] = [ISLANDS, 1, 2, 3, DUSK, 5];
+/// How long the first morning stays whole before its ground breaks.
+
+/// The numbers that describe how a stage looks, in groups of four. The first twelve groups go to the shaders.
+pub const LOOK: usize = 52;
+pub type Look = [f32; LOOK];
+pub const CAMERA: usize = 48;
+
+const LOOKS: [Look; STAGES] = [
+    [   // Dusk: a low sun, violet haze and embers.
+        1.0, 0.42, 0.15, 4.6,      // the colour and strength of the sun
+        0.10, 0.262, 0.96, 1.0,    // its direction, and how bright its disc is
+        0.022, 0.020, 0.060, 1.0,  // the top of the sky, and stars
+        0.075, 0.035, 0.085, 0.92, // the horizon, and clouds
+        0.95, 0.24, 0.075, 1.0,    // the horizon below the sun, and fog
+        1.0, 1.0, 1.0, 1.0,        // the ground's tint, and puddles
+        1.0, 0.22, 0.03, 1.0,      // the light in its cracks, and how much there is
+        1.0, 1.0, 1.0, 1.0,        // the grass's tint and height
+        1.0, 0.34, 0.07, 0.0,      // what floats in the air, and how long its streaks are
+        2.2, 0.9, 0.4, 1.0,        // its speed and size
+        0.050, 0.055, 0.135, 1.0,  // the light from above, and the exposure
+        0.030, 0.018, 0.036, 0.0,  // the clouds' colour, and how much the ground itself shines
+        0.42, 24.0, 0.0, 1.02,     // the camera: how high, how far, how much it looks up, and its angle
+    ],
+    [   // Rain of fire: a black and red sky, burnt ground, rivers of glowing cracks.
+        1.0, 0.44, 0.22, 4.6,
+        0.42, 0.38, 0.82, 0.25,
+        0.050, 0.007, 0.005, 0.0,
+        0.23, 0.030, 0.012, 1.0,
+        1.10, 0.20, 0.035, 0.68,
+        0.34, 0.30, 0.31, 0.0,
+        1.0, 0.26, 0.03, 2.4,
+        0.30, 0.20, 0.18, 0.55,
+        1.0, 0.30, 0.05, 0.35,
+        5.0, -5.5, 3.0, 1.7,
+        0.165, 0.110, 0.115, 1.0,
+        0.036, 0.010, 0.008, 0.0,
+        0.38, 27.0, 0.17, 1.08,
+    ],
+    [   // The flood: a cold storm without a sun.
+        0.62, 0.86, 0.95, 2.3,
+        -0.35, 0.62, 0.70, 0.0,
+        0.020, 0.042, 0.055, 0.0,
+        0.095, 0.150, 0.165, 1.0,
+        0.200, 0.300, 0.315, 0.80,
+        0.62, 0.72, 0.74, 1.35,
+        0.10, 0.50, 0.60, 0.0,
+        0.55, 0.85, 0.70, 0.85,
+        0.55, 0.75, 0.85, 1.0,
+        7.0, -34.0, 5.0, 0.55,
+        0.085, 0.125, 0.150, 1.15,
+        0.030, 0.046, 0.054, 0.0,
+        0.37, 30.0, 0.20, 1.10,
+    ],
+    [   // The sky tears: violet night, and light from another world.
+        0.72, 0.42, 1.15, 3.6,
+        0.05, 0.42, 0.90, 0.0,
+        0.030, 0.007, 0.075, 1.6,
+        0.130, 0.025, 0.200, 0.55,
+        0.50, 0.12, 0.72, 0.62,
+        0.70, 0.55, 1.0, 0.7,
+        0.75, 0.15, 1.0, 1.6,
+        0.85, 0.45, 1.5, 0.9,
+        0.75, 0.40, 1.2, 0.12,
+        0.0, 4.5, 0.0, 1.4,
+        0.105, 0.050, 0.190, 1.05,
+        0.060, 0.016, 0.095, 0.0,
+        0.36, 30.0, 0.34, 1.18,
+    ],
+    [   // Islands in a bright morning sky.
+        1.0, 0.80, 0.55, 6.4,
+        0.55, 0.48, 0.68, 1.0,
+        0.045, 0.165, 0.520, 0.0,
+        0.230, 0.400, 0.680, 0.80,
+        0.88, 0.70, 0.56, 0.60,
+        1.65, 1.60, 1.25, 0.4,
+        1.0, 0.75, 0.25, 0.0,
+        0.55, 1.45, 0.65, 1.25,
+        1.0, 0.92, 0.70, 0.0,
+        0.8, 0.9, 0.3, 0.8,
+        0.200, 0.270, 0.390, 0.92,
+        0.78, 0.76, 0.80, 0.0,
+        0.47, 33.0, 0.17, 1.12,
+    ],
+    [   // The world closes. A small star hangs in its middle, and the ground itself shines.
+        0.62, 0.95, 1.0, 5.0,
+        0.10, 0.95, 0.42, 0.0,
+        0.004, 0.030, 0.042, 0.4,
+        0.010, 0.060, 0.075, 0.0,
+        0.030, 0.130, 0.140, 0.42,
+        0.55, 0.85, 0.95, 0.25,
+        0.05, 1.0, 0.72, 2.4,
+        0.30, 1.25, 1.35, 1.1,
+        0.20, 1.0, 0.80, 0.0,
+        0.5, 0.7, -0.5, 1.3,
+        0.045, 0.130, 0.150, 1.05,
+        0.020, 0.060, 0.070, 1.0,
+        0.36, 32.0, 0.46, 1.30,
+    ],
+];
+
+/// The radius of the closed world, and its distance around from the hero to the far side.
+pub const BALL: f32 = 225.0;
+pub const PULSES: usize = 36;
+/// How fast the great wave runs when it is out in the open.
+pub const SURGE_SPEED: f32 = 33.0;
+/// How high the hole in the sky hangs.
+pub const HOLE_HEIGHT: f32 = 58.0;
+
+/// A shock that throws the far swarm away.
+#[derive(Clone, Copy)]
+pub struct Pulse { pub x: f32, pub z: f32, pub radius: f32, pub age: f32, pub life: f32 }
+const NO_PULSE: Pulse = Pulse { x: 0.0, z: 0.0, radius: 0.0, age: 1.0, life: 1.0 };
+
+/// The wall of water that the hero sends out: it spreads from `from` like a fan around the way `x`, `z`, and its front
+/// is `at` metres away.
+#[derive(Clone, Copy)]
+pub struct Surge { pub from: (f32, f32), pub x: f32, pub z: f32, pub at: f32, pub height: f32, pub speed: f32, end: f32 }
+const NO_SURGE: Surge = Surge { from: (0.0, 0.0), x: 0.0, z: 1.0, at: 0.0, height: 0.0, speed: 0.0, end: 0.0 };
+
+#[derive(Clone, Copy)]
+pub struct Meteor { pub p: V3, pub v: V3, pub size: f32, pub turn: f32, pub seed: f32 }
+
+/// What the disasters do to whatever is at one place.
+#[derive(Clone, Copy)]
+pub struct Gust {
+    pub x: f32, pub z: f32, pub lift: f32,
+    /// How deep the water of the great wave is. Each creature drifts at a height of its own in it.
+    pub wet: f32,
+    /// How firmly it holds. 0 is no hold at all.
+    pub grip: f32,
+    /// The part of the creatures that it kills in a second.
+    pub doom: f32,
+}
+
+/// The forces of one frame. It is small, so every thread has its own copy.
+#[derive(Clone, Copy)]
+pub struct Field {
+    pub time: f32,
+    pub hero: (f32, f32),
+    /// The hole's place, and its strength.
+    pub hole: (f32, f32, f32),
+    pub surge: Surge,
+    pub sea: f32,
+    pub pulses: [Pulse; PULSES],
+}
+
+impl Field {
+    /// Whether anything pulls or pushes now.
+    pub fn active(&self) -> bool {
+        self.surge.height > 0.01 || self.hole.2 > 0.01 || self.pulses.iter().any(|p| p.age < p.life)
+    }
+
+    /// How far the front of the wave has come. `side` is the sine of the angle between that way and the middle one.
+    pub fn front(&self, side: f32) -> f32 {
+        self.surge.at + (self.surge.at / 70.0).min(1.0) * (6.0 * (side * 5.3).sin() + 3.0 * (side * 13.0 + 1.0).sin())
+    }
+
+    /// The height of the sea and of the wall of water above it. `surge_h` in the shaders is the same formula.
+    pub fn surge_at(&self, x: f32, z: f32) -> f32 {
+        if self.surge.height <= 0.01 { return 0.0; }
+        let s = &self.surge;
+        let (dx, dz) = (x - s.from.0, z - s.from.1);
+        let r = (dx * dx + dz * dz).sqrt() + 0.01;
+        let (along, side) = ((dx * s.x + dz * s.z) / r, (dx * s.z - dz * s.x) / r);
+        // A higher wave is also a longer one.
+        let long = (s.height / 16.0).max(1.0);
+        // Most places are out of its reach, and the front is never more than 9 metres ahead of its middle.
+        if along < 0.10 || r > s.at + 9.0 + 5.0 * long { return 0.0; }
+        let behind = (self.front(side) - r) / long;
+        if behind < -5.0 { return 0.0; }
+        let back = behind.max(0.0);
+        // It grows lower to the sides, and leaves the hero dry.
+        let fan = smooth(0.10, 0.66, along) * smooth(3.0, 24.0, r) * (0.90 + 0.10 * (side * 9.0 + s.at * 0.03).sin());
+        s.height * fan * smooth(-5.0, 6.0, behind) * ((-back / 36.0).exp() + 0.10 * (behind * 0.16 + side * 3.0).sin() * (-back / 120.0).exp())
+    }
+
+    pub fn gust(&self, x: f32, z: f32) -> Gust {
+        let mut g = Gust { x: 0.0, z: 0.0, lift: 0.0, wet: 0.0, grip: 0.0, doom: 0.0 };
+        let wall = self.surge_at(x, z).max(0.0);
+        if wall > 0.35 {
+            let k = (wall / 3.0).min(1.0);
+            let (dx, dz) = (x - self.surge.from.0, z - self.surge.from.1);
+            let v = self.surge.speed * k / ((dx * dx + dz * dz).sqrt() + 0.01);
+            g.x = dx * v;
+            g.z = dz * v;
+            g.wet = wall;
+            g.grip = 5.0 * k;
+            g.doom = 0.16 * k;
+        }
+        if self.hole.2 > 0.01 {
+            let (dx, dz) = (self.hole.0 - x, self.hole.1 - z);
+            let r = (dx * dx + dz * dz).sqrt() + 0.5;
+            if r < 330.0 {
+                let s = self.hole.2;
+                let near = (-r / 62.0).exp();
+                let fade = smooth(330.0, 230.0, r);
+                let inward = (3.0 + 17.0 * near) * fade;
+                let around = (3.5 + 27.0 * near) * fade;
+                let grip = s * (1.0 + 5.0 * near) * fade;
+                let (vx, vz) = ((dx * inward + dz * around) / r, (dz * inward - dx * around) / r);
+                let all = g.grip + grip + 1e-5;
+                g.x = (g.x * g.grip + vx * grip) / all;
+                g.z = (g.z * g.grip + vz * grip) / all;
+                // Close to the middle they rise in a column, up into the hole.
+                let up = smooth(46.0, 7.0, r);
+                g.lift = g.lift.max(s * HOLE_HEIGHT * 1.35 * up * up);
+                g.grip = all;
+                if r < 13.0 { g.doom += 0.75 * s; }
+            }
+        }
+        for p in self.pulses.iter() {
+            if p.age >= p.life { continue; }
+            let (dx, dz) = (x - p.x, z - p.z);
+            let r2 = dx * dx + dz * dz;
+            if r2 > p.radius * p.radius { continue; }
+            let r = r2.sqrt() + 0.5;
+            let t = p.age / p.life;
+            let front = p.radius * t.sqrt();
+            let k = (1.0 - ((r - front) / (0.30 * p.radius)).abs()).max(0.0) * (1.0 - t);
+            if k <= 0.0 { continue; }
+            let push = 46.0 * k;
+            let all = g.grip + 9.0 * k + 1e-5;
+            g.x = (g.x * g.grip + dx / r * push * 9.0 * k) / all;
+            g.z = (g.z * g.grip + dz / r * push * 9.0 * k) / all;
+            g.lift = g.lift.max(p.radius * 0.34 * k);
+            g.grip = all;
+            if r < p.radius * 0.45 { g.doom += 3.5 * k; }
+        }
+        g
+    }
+}
+
+/// What the world asks the game to show and to break.
+#[derive(Clone, Copy)]
+pub enum Event {
+    /// A new stage begins.
+    Stage(usize),
+    /// A rock from the sky lands: where, and how large it is.
+    Landing(f32, f32, f32),
+    /// Lightning strikes the ground.
+    Lightning(f32, f32),
+    /// The hero sends the great wave out: the way it goes.
+    Surge(f32),
+    /// The ground groans before it breaks.
+    Quake,
+    /// A plate starts to fall.
+    Fall(f32, f32),
+}
+
+pub struct World {
+    pub stage: usize,
+    /// Seconds since this stage began, and how many seconds a stage takes. It is below 0 while the first ground is still whole.
+    pub since: f32, pub pace: f32,
+    /// Where the hero will be in a moment, from where he is now. The ground there comes together in time.
+    pub way: (f32, f32),
+    pub time: f32,
+    pub look: Look, from: Look,
+    pub rift: f32, pub broken: f32, pub curve: f32, pub sea: f32,
+    pub field: Field,
+    /// How far the things in the air have been blown.
+    pub air: V3,
+    pub meteors: Vec<Meteor>,
+    /// How much larger everything is, because the crowd is.
+    pub size: f32,
+    /// How many times as many rocks and bolts as against 10,000 enemies.
+    pub many: f32,
+    next_meteor: f32, next_surge: f32, next_bolt: f32, next_fall: f32,
+    /// The plate that falls or rises, and since when.
+    falling: Vec<(usize, f32)>,
+    pub events: Vec<Event>,
+    /// Set while a picture is made, so that the stage does not go on.
+    pub hold: bool,
+    dusk_over: bool,
+}
+
+const DRY: f32 = -7.0;
+
+impl World {
+    /// The ground stays whole for `peace` seconds.
+    pub fn new(pace: f32, peace: f32) -> World {
+        plates().on = false;
+        World {
+            stage: ORDER[0], since: -peace, pace, way: (0.0, 0.0), time: 0.0, look: LOOKS[ORDER[0]], from: LOOKS[ORDER[0]],
+            rift: 0.0, broken: 0.0, curve: 0.0, sea: DRY,
+            field: Field { time: 0.0, hero: (0.0, 0.0), hole: (0.0, 0.0, 0.0), surge: NO_SURGE, sea: DRY, pulses: [NO_PULSE; PULSES] },
+            air: v3(0.0, 0.0, 0.0), meteors: Vec::new(),
+            size: 1.0, many: 1.0, next_meteor: 0.0, next_surge: 0.0, next_bolt: 0.0, next_fall: 7.0, falling: Vec::new(), events: Vec::new(), hold: false, dusk_over: false,
+        }
+    }
+
+    /// The stage after this one. Dusk brings no disaster, so it comes only once.
+    pub fn next(&self) -> usize {
+        let k = ORDER.iter().position(|s| *s == self.stage).unwrap_or(0);
+        let next = ORDER[(k + 1) % STAGES];
+        if next == DUSK && self.dusk_over { ORDER[(k + 2) % STAGES] } else { next }
+    }
+
+    pub fn enter(&mut self, stage: usize) {
+        if stage == DUSK { self.dusk_over = true; }
+        self.from = self.look;
+        self.stage = stage;
+        self.since = 0.0;
+        self.next_meteor = 0.8;
+        self.next_surge = 3.5;
+        self.next_bolt = 2.0;
+        self.next_fall = 7.0;
+        self.events.push(Event::Stage(stage));
+    }
+
+    /// Goes to a stage at once, for a picture.
+    pub fn jump(&mut self, stage: usize) {
+        self.enter(stage);
+        self.events.clear();
+        self.look = LOOKS[stage];
+        self.from = self.look;
+        self.rift = if stage == 3 { 1.0 } else { 0.0 };
+        self.broken = if stage == ISLANDS { 1.0 } else { 0.0 };
+        self.curve = if stage == 5 { 1.0 / BALL } else { 0.0 };
+        self.sea = if stage == 2 { 0.35 } else { DRY };
+        self.since = 11.0;
+        self.next_meteor = 0.0; self.next_surge = 0.0; self.next_bolt = 0.0; self.next_fall = 0.0;
+    }
+
+    pub fn pulse(&mut self, x: f32, z: f32, radius: f32, life: f32) {
+        let mut k = 0usize;
+        for i in 0..PULSES {
+            if self.field.pulses[i].age >= self.field.pulses[i].life { k = i; break; }
+            if self.field.pulses[i].radius < self.field.pulses[k].radius { k = i; }
+        }
+        self.field.pulses[k] = Pulse { x, z, radius, age: 0.0, life };
+    }
+
+    fn throw(&mut self, hero: (f32, f32), ahead: f32, rng: &mut Rng) {
+        // Most land far away in the swarm, and the largest ones there.
+        let far = rng.f() < 0.62;
+        let a = ahead + rng.range(-0.75, 0.75);
+        let d = if far { 68.0 + 260.0 * self.size.sqrt() * rng.f() * rng.f() } else { rng.range(22.0, 68.0) };
+        let size = if far { rng.range(2.6, 6.5) * (1.0 + d / 300.0) } else { rng.range(1.3, 2.9) };
+        let to = v3(hero.0 + a.sin() * d, 0.0, hero.1 + a.cos() * d);
+        let way = v3(rng.range(-0.75, 0.75), -1.0, rng.range(-0.9, 0.1)).norm();
+        let v = way.mul(if far { 105.0 } else { 78.0 });
+        let t = if far { 2.6 } else { 1.9 };
+        self.meteors.push(Meteor { p: to.sub(v.mul(t)), v, size, turn: rng.range(0.0, TAU), seed: rng.f() });
+    }
+
+    pub fn surge(&mut self, ahead: f32) {
+        // It rises in front of the hero, and runs to where the player looks.
+        self.field.surge = Surge { from: self.field.hero, x: ahead.sin(), z: ahead.cos(), at: 7.0, height: 0.02, speed: 0.0, end: 540.0 };
+        self.events.push(Event::Surge(ahead));
+    }
+
+    /// No wave for a while. The film needs this.
+    pub fn still(&mut self) { self.field.surge = NO_SURGE; self.next_surge = 5.0; }
+
+    #[inline(never)]
+    pub fn step(&mut self, dt: f32, hero: (f32, f32), ahead: f32, rng: &mut Rng) {
+        self.time += dt;
+        let whole = self.since < 0.0;
+        self.since += dt;
+        // The first stage announces itself when its ground breaks.
+        if whole && self.since >= 0.0 { self.events.push(Event::Stage(self.stage)); }
+        self.field.time = self.time;
+        self.field.hero = hero;
+        if self.since > self.pace && !self.hold {
+            let next = self.next();
+            self.enter(next);
+        }
+        let t = smooth(0.0, 9.0, self.since);
+        for k in 0..LOOK { self.look[k] = mix(self.from[k], LOOKS[self.stage][k], t); }
+        self.air = self.air.add(v3(self.look[36], self.look[37], self.look[38]).mul(dt));
+        let ease = |now: f32, to: f32, rate: f32| now + (to - now).clamp(-rate * dt, rate * dt);
+        let is = |k: usize| if self.stage == k { 1.0f32 } else { 0.0 };
+        let (rift, broken, curve) = (is(3), if self.since < 0.0 { 0.0 } else { is(ISLANDS) }, is(5));
+        self.rift = ease(self.rift, rift, 0.16);
+        self.broken = ease(self.broken, broken, 0.22);
+        // The ground closes slowly at first.
+        self.curve = ease(self.curve, curve / BALL, (0.02 + self.curve * BALL * 0.35) / BALL);
+        self.sea = ease(self.sea, if self.stage == 2 { 0.35 } else { DRY }, if self.stage == 2 { 1.0 } else { 1.6 });
+        self.field.sea = self.sea;
+        for p in self.field.pulses.iter_mut() { p.age += dt; }
+
+        // Rocks fall in the second stage, and later now and then in the closed world.
+        if self.stage == 1 || (self.stage == 5 && self.since > 12.0) {
+            self.next_meteor -= dt;
+            if self.next_meteor <= 0.0 && self.meteors.len() < (24.0 * self.many) as usize {
+                self.next_meteor = if self.stage == 1 { rng.range(0.14, 0.46) } else { rng.range(0.7, 1.6) } / self.many;
+                self.throw(hero, ahead, rng);
+            }
+        }
+        let mut k = 0usize;
+        while k < self.meteors.len() {
+            let m = &mut self.meteors[k];
+            m.p = m.p.add(m.v.mul(dt));
+            m.turn += dt * 5.0;
+            let m = *m;
+            if m.p.y < ground(m.p.x, m.p.z) {
+                self.events.push(Event::Landing(m.p.x, m.p.z, m.size));
+                self.meteors.swap_remove(k);
+            } else { k += 1; }
+        }
+
+        // Walls of water.
+        let s = &mut self.field.surge;
+        if s.height > 0.0 {
+            // It has to pile up before it runs.
+            s.speed = SURGE_SPEED * mix(0.40, 1.0, smooth(5.0, 55.0, s.at));
+            s.at += s.speed * dt;
+            let left = s.end - s.at;
+            s.height = (s.height + dt * 11.0 * self.size).min(16.0 * self.size.powf(0.7)).min(left * 0.09 * self.size);
+            if left <= 0.5 { s.height = 0.0; }
+        } else if self.stage == 2 && self.since < self.pace - 10.0 {
+            self.next_surge -= dt;
+            if self.next_surge <= 0.0 { self.next_surge = 4.0; self.surge(ahead + rng.range(-0.12, 0.12)); }
+        }
+        if self.stage == 2 {
+            self.next_bolt -= dt;
+            if self.next_bolt <= 0.0 {
+                self.next_bolt = rng.range(0.35, 2.0) / self.many.sqrt();
+                let a = ahead + rng.range(-0.9, 0.9);
+                let d = rng.range(26.0, 260.0);
+                self.events.push(Event::Lightning(hero.0 + a.sin() * d, hero.1 + a.cos() * d));
+            }
+        }
+
+        // The hole follows the player's eyes, slowly.
+        let (tx, tz) = (hero.0 + ahead.sin() * 128.0, hero.1 + ahead.cos() * 128.0);
+        let h = &mut self.field.hole;
+        if h.2 <= 0.0 { h.0 = tx; h.1 = tz; }
+        let k = 1.0 - (-dt * 0.35).exp();
+        h.0 += (tx - h.0) * k;
+        h.1 += (tz - h.1) * k;
+        h.2 = smooth(0.35, 1.0, self.rift);
+
+        self.move_plates(dt, hero, rng);
+    }
+
+    #[inline(never)]
+    fn move_plates(&mut self, dt: f32, hero: (f32, f32), rng: &mut Rng) {
+        let p = plates();
+        if self.broken <= 0.0 { p.on = false; self.falling.clear(); return; }
+        p.on = true;
+        if self.stage == ISLANDS {
+            self.next_fall -= dt;
+            if self.next_fall <= 0.0 && self.falling.len() < 24 {
+                self.next_fall = rng.range(0.25, 0.9);
+                let a = rng.range(0.0, TAU);
+                let d = rng.range(54.0, 130.0);
+                let (x, z) = (hero.0 + a.sin() * d, hero.1 + a.cos() * d);
+                let k = p.under(x, z).0;
+                if !self.falling.iter().any(|f| f.0 == k) { self.falling.push((k, 0.0)); self.events.push(Event::Fall(x, z)); }
+            }
+        }
+        for f in self.falling.iter_mut() { f.1 += dt; }
+        self.falling.retain(|f| f.1 < 9.0);
+        // The cracks run outwards from the hero, and close again when the stage is over.
+        let front = if self.stage == ISLANDS { self.since * 26.0 } else { 1e6 };
+        for k in 0..PLATES {
+            let away = |a: f32, b: f32| { let d = a - b; d - (d / PLATE_SPAN + 0.5).floor() * PLATE_SPAN };
+            let (dx, dz) = (away(p.site[k][0], hero.0), away(p.site[k][1], hero.1));
+            // The distance to the hero's way, and not only to him, so that he never runs onto a plate that is still low.
+            let (wx, wz) = self.way;
+            let along = ((dx * wx + dz * wz) / (wx * wx + wz * wz + 0.01)).clamp(0.0, 1.0);
+            let (ax, az) = (dx - wx * along, dz - wz * along);
+            let d = (ax * ax + az * az).sqrt();
+            let h = |salt: u32| unit(hash2(k as i32, 5, salt));
+            // The plates near the hero come together, so that there is always ground to stand on.
+            let free = smooth(24.0, 54.0, d);
+            let open = self.broken * smooth(front, front - 40.0, d).min(1.0);
+            let high = smooth(28.0, 90.0, d);
+            let mut fall = 0.0f32;
+            let mut lift = open * free * (h(1) * h(1) * 15.0 * (0.3 + high) - 2.5 + 0.9 * (self.time * (0.35 + 0.4 * h(2)) + h(3) * TAU).sin());
+            for f in self.falling.iter() {
+                if f.0 != k { continue; }
+                // It shakes, falls, and rises again.
+                let t = f.1;
+                fall += if t < 0.8 { 0.12 * (t * 55.0).sin() } else if t < 4.0 { -11.0 * (t - 0.8) * (t - 0.8) } else { -112.0 * (1.0 - smooth(4.0, 9.0, t)) };
+            }
+            // One that the hero comes near to rises again at once.
+            lift += fall * smooth(24.0, 50.0, d);
+            let lean = open * free * 0.11;
+            let sway = 0.35 * (self.time * 0.6 + h(6) * TAU).sin();
+            p.now[k] = [lift, lean * ((h(4) - 0.5) * 2.0 + sway), lean * ((h(5) - 0.5) * 2.0 - sway), open * (0.10 + free * (0.5 + 1.7 * h(7)))];
+        }
+    }
+}

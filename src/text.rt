@@ -1,0 +1,129 @@
+//! The font, drawn once into a texture, and the list of letters and panels of one frame.
+
+use crate::objc::*;
+
+const SIDE: usize = 2048;
+const SIZE: f64 = 140.0;
+/// The letters of the title are drawn larger.
+const TITLE: f64 = 330.0;
+pub const NAME: &str = "RATTLED";
+/// Each letter of the title once.
+const TITLE_LETTERS: &str = "RATLED";
+const LETTERS: &str = "ABCÇDEFGĞHIİJKLMNOÖPQRSŞTUÜVWXYZabcçdefgğhıijklmnoöpqrsştuüvwxyz0123456789.,:;!?%+-/()·×'";
+
+#[derive(Clone, Copy)]
+struct Glyph { c: char, big: bool, u: f32, v: f32, w: f32, h: f32, left: f32, base: f32, advance: f32 }
+
+pub struct Font { glyphs: Vec<Glyph>, pub pixels: Vec<u8> }
+
+pub const SIDE_PIXELS: usize = SIDE;
+
+impl Font {
+    pub fn new() -> Font {
+        let mut pixels: Vec<u8> = vec![0; SIDE * SIDE];
+        let mut glyphs: Vec<Glyph> = Vec::new();
+        unsafe {
+            let space = CGColorSpaceCreateDeviceGray();
+            let c = CGBitmapContextCreate(pixels.as_mut_ptr(), SIDE, SIDE, 8, SIDE, space, 0);
+            CGContextSetGrayFillColor(c, 1.0, 1.0);
+            let small = CTFontCreateWithName(text("AvenirNext-DemiBold"), SIZE, null());
+            let large = CTFontCreateWithName(text("AvenirNext-Heavy"), TITLE, null());
+            let (mut x, mut y) = (4.0f64, 4.0f64);
+            for big in [false, true] {
+                let (font, size, letters) = if big { (large, TITLE, TITLE_LETTERS) } else { (small, SIZE, LETTERS) };
+                let row = size * 1.24;
+                if big { x = 4.0; y += SIZE * 1.24 + 4.0; }
+                for ch in letters.chars() {
+                    let code = [ch as u32 as u16];
+                    let mut g = [0u16];
+                    CTFontGetGlyphsForCharacters(font, code.as_ptr(), g.as_mut_ptr(), 1);
+                    let advance = CTFontGetAdvancesForGlyphs(font, 0, g.as_ptr(), null(), 1);
+                    let w = advance + 10.0;
+                    if x + w > SIDE as f64 - 4.0 { x = 4.0; y += row; }
+                    // CoreGraphics counts Y from the bottom of the bitmap.
+                    let base = SIDE as f64 - (y + size * 0.95);
+                    let at = [Point { x: x + 5.0, y: base }];
+                    CTFontDrawGlyphs(font, g.as_ptr(), at.as_ptr(), 1, c);
+                    glyphs.push(Glyph {
+                        c: ch, big, u: x as f32, v: y as f32, w: w as f32, h: row as f32,
+                        left: 5.0, base: (size * 0.95) as f32, advance: advance as f32,
+                    });
+                    x += w + 4.0;
+                }
+            }
+            CGContextRelease(c);
+        }
+        Font { glyphs, pixels }
+    }
+
+    fn find(&self, c: char, big: bool) -> Option<Glyph> {
+        for g in self.glyphs.iter() { if g.c == c && g.big == big { return Some(*g); } }
+        None
+    }
+
+    pub fn width(&self, s: &str, size: f32) -> f32 {
+        let k = size / SIZE as f32;
+        let mut w = 0.0;
+        for c in s.chars() { w += match self.find(c, false) { Some(g) => g.advance * k, None => size * 0.28 }; }
+        w
+    }
+}
+
+/// The letters and panels of one frame, in pixels from the top left. Each is sixteen floats.
+pub struct Ui { pub quads: Vec<f32> }
+
+impl Ui {
+    pub fn new() -> Ui { Ui { quads: Vec::new() } }
+    pub fn count(&self) -> usize { self.quads.len() / 16 }
+
+    fn quad(&mut self, rect: [f32; 4], uv: [f32; 4], color: [f32; 4], extra: [f32; 4]) {
+        self.quads.extend_from_slice(&rect);
+        self.quads.extend_from_slice(&uv);
+        self.quads.extend_from_slice(&color);
+        self.quads.extend_from_slice(&extra);
+    }
+
+    /// `glow` is how bright the border is; there is no border if it is 0.
+    pub fn panel(&mut self, x: f32, y: f32, w: f32, h: f32, round: f32, color: [f32; 4], glow: f32, border: f32) {
+        self.quad([x, y, w, h], [0.0; 4], color, [1.0, round.min(h * 0.5).min(w * 0.5), glow, if glow > 0.0 { border } else { 0.0 }]);
+    }
+
+    pub fn halo(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        self.quad([x - w * 0.5, y - h * 0.5, w, h], [0.0; 4], color, [2.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// Writes `s` with its middle line at `y`. `align` is 0 for left, 0.5 for the middle and 1 for right.
+    pub fn text(&mut self, font: &Font, s: &str, x: f32, y: f32, size: f32, align: f32, color: [f32; 4]) {
+        let k = size / SIZE as f32;
+        let mut at = x - font.width(s, size) * align;
+        let base = y + size * 0.35;
+        for c in s.chars() {
+            let g = match font.find(c, false) { Some(g) => g, None => { at += size * 0.28; continue; } };
+            let t = SIDE as f32;
+            self.quad([at - g.left * k, base - g.base * k, g.w * k, g.h * k], [g.u / t, g.v / t, (g.u + g.w) / t, (g.v + g.h) / t], color, [0.0; 4]);
+            at += g.advance * k;
+        }
+    }
+
+    /// The title, `size` pixels high. If it is `hot`, the rat in it burns, and the rest is pale stone.
+    pub fn title(&mut self, font: &Font, x: f32, y: f32, size: f32, color: [f32; 4], hot: bool) {
+        let k = size / TITLE as f32;
+        let space = size * 0.07;
+        let mut w = space * (NAME.len() - 1) as f32;
+        for c in NAME.chars() { if let Some(g) = font.find(c, true) { w += g.advance * k; } }
+        let mut at = x - w * 0.5;
+        for (n, c) in NAME.chars().enumerate() {
+            if let Some(g) = font.find(c, true) {
+                let t = SIDE as f32;
+                let heat = if !hot { 0.0 } else if n < 3 { 1.0 } else { 0.51 };
+                let part = [g.u / t, g.v / t, (g.u + g.w) / t, (g.v + g.h) / t];
+                // A shadow, because the pale letters can stand in front of a bright sky.
+                for (right, down) in [(-0.012f32, 0.006f32), (0.012, 0.006), (0.0, 0.026), (0.0, -0.008)] {
+                    self.quad([at - g.left * k + right * size, y + size * 0.35 - g.base * k + down * size, g.w * k, g.h * k], part, [0.02, 0.01, 0.01, 0.5 * color[3]], [0.0; 4]);
+                }
+                self.quad([at - g.left * k, y + size * 0.35 - g.base * k, g.w * k, g.h * k], part, color, [0.0, heat, 0.0, 0.0]);
+                at += g.advance * k + space;
+            }
+        }
+    }
+}

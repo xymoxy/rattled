@@ -1,0 +1,1143 @@
+//! All models are made here, by code. There are no asset files.
+
+use crate::math::*;
+
+/// A vertex is ten floats: position, normal, limb, `t`, glow, and shade.
+///
+/// `t` is the distance along a limb that moves. On a body it says how hidden the place is: 1 is inside a gap.
+/// `shade` picks the material. On a creature it goes from bare skin (-1) over fur (0) to horn (1).
+pub const FLOATS: usize = 10;
+
+#[derive(Clone, Copy)]
+pub struct Range { pub first: usize, pub count: usize, pub base: usize }
+
+/// What a part of a model looks like and which limb moves it.
+#[derive(Clone, Copy)]
+pub struct Look { pub limb: f32, pub t: f32, pub glow: f32, pub shade: f32 }
+
+const fn look(limb: f32, t: f32, glow: f32, shade: f32) -> Look { Look { limb, t, glow, shade } }
+
+/// The proportions of the broken pieces. The last one is long.
+pub const SHARDS: [[f32; 3]; 5] = [[1.0, 0.72, 0.82], [0.80, 1.05, 0.66], [1.15, 0.46, 0.80], [0.74, 0.80, 0.95], [0.42, 0.40, 1.55]];
+
+const SHELL: Look = look(0.0, 0.0, 0.0, 0.0);
+const FUR: Look = look(0.0, 0.0, 0.0, 0.0);
+const SKIN: Look = look(0.0, 0.0, 0.0, -1.0);
+const HORN: Look = look(0.0, 0.0, 0.0, 1.0);
+const HORN_ROOT: Look = look(0.0, 0.3, 0.0, 0.15);
+const EYE: Look = look(0.0, 0.0, 3.0, 0.0);
+
+impl Look {
+    fn to(self, o: Look, k: f32) -> Look {
+        look(self.limb, mix(self.t, o.t, k), mix(self.glow, o.glow, k), mix(self.shade, o.shade, k))
+    }
+    fn on(self, limb: f32, t: f32) -> Look { look(limb, t, self.glow, self.shade) }
+}
+
+/// A smooth curve through `keys`, which are evenly spaced from 0 to 1.
+fn curve(keys: &[f32], t: f32) -> f32 {
+    let last = keys.len() - 1;
+    let x = t.clamp(0.0, 1.0) * last as f32;
+    let k = (x as usize).min(last - 1);
+    let f = x - k as f32;
+    let (b, c) = (keys[k], keys[k + 1]);
+    let a = if k == 0 { b * 2.0 - c } else { keys[k - 1] };
+    let d = if k + 2 > last { c * 2.0 - b } else { keys[k + 2] };
+    b + 0.5 * f * (c - a + f * (2.0 * a - 5.0 * b + 4.0 * c - d + f * (3.0 * (b - c) + d - a)))
+}
+
+fn bezier(a: V3, b: V3, c: V3, t: f32) -> V3 { a.lerp(b, t).lerp(b.lerp(c, t), t) }
+
+/// The middle line of a body, with its half width and half height.
+struct Spine { y: [f32; 6], z: [f32; 6], w: [f32; 6], h: [f32; 6] }
+
+impl Spine {
+    fn at(&self, s: f32) -> V3 { v3(0.0, curve(&self.y, s), curve(&self.z, s)) }
+    /// The direction that is up for the body. It turns with the line.
+    fn up(&self, s: f32) -> V3 {
+        let d = self.at((s + 0.02).min(1.0)).sub(self.at((s - 0.02).max(0.0))).norm();
+        v3(1.0, 0.0, 0.0).cross(d).norm()
+    }
+    /// A point of the skin, `out` times as far from the line as the skin is.
+    fn skin(&self, s: f32, angle: f32, out: f32) -> V3 {
+        let up = self.up(s);
+        let (c, d) = (angle.cos(), angle.sin());
+        self.at(s).add(v3(c * curve(&self.w, s) * out, 0.0, 0.0)).add(up.mul(d * curve(&self.h, s) * out))
+    }
+}
+
+/// How finely a creature is made.
+#[derive(Clone, Copy)]
+struct Fine { rows: usize, cols: usize, level: usize }
+
+pub struct Pool { pub v: Vec<f32>, pub i: Vec<u32>, start_v: usize, start_i: usize }
+
+impl Pool {
+    pub fn new() -> Pool { Pool { v: Vec::new(), i: Vec::new(), start_v: 0, start_i: 0 } }
+
+    fn begin(&mut self) {
+        self.start_v = self.v.len() / FLOATS;
+        self.start_i = self.i.len();
+    }
+
+    fn end(&self) -> Range {
+        Range { first: self.start_i, count: self.i.len() - self.start_i, base: self.start_v }
+    }
+
+    fn next(&self) -> u32 { (self.v.len() / FLOATS - self.start_v) as u32 }
+
+    fn vertex(&mut self, p: V3, n: V3, look: Look) {
+        self.v.push(p.x); self.v.push(p.y); self.v.push(p.z);
+        self.v.push(n.x); self.v.push(n.y); self.v.push(n.z);
+        self.v.push(look.limb); self.v.push(look.t); self.v.push(look.glow); self.v.push(look.shade);
+    }
+
+    fn place_of(&self, k: usize) -> V3 {
+        let o = (self.start_v + k) * FLOATS;
+        v3(self.v[o], self.v[o + 1], self.v[o + 2])
+    }
+
+    fn triangle(&mut self, a: V3, b: V3, c: V3, out: V3, look: Look) {
+        let mut n = b.sub(a).cross(c.sub(a)).norm();
+        if n.dot(out) < 0.0 { n = n.mul(-1.0); }
+        let f = self.next();
+        self.vertex(a, n, look); self.vertex(b, n, look); self.vertex(c, n, look);
+        self.i.push(f); self.i.push(f + 1); self.i.push(f + 2);
+    }
+
+    /// The surface that `shape` gives for `u` and `v` from 0 to 1. If it is `closed`, `v` goes all the way around.
+    #[inline(never)]
+    fn surface(&mut self, rows: usize, cols: usize, closed: bool, shape: &dyn Fn(f32, f32) -> V3, looks: &dyn Fn(f32, f32) -> Look) {
+        let first = self.next();
+        for r in 0..rows {
+            let u = r as f32 / (rows - 1) as f32;
+            for c in 0..cols + 1 {
+                let v = c as f32 / cols as f32;
+                self.vertex(shape(u, v), v3(0.0, 0.0, 0.0), looks(u, v));
+            }
+        }
+        self.finish(first as usize, rows, cols, closed);
+    }
+
+    /// Joins the vertices from `first` on into a surface, and finds its normals.
+    #[inline(never)]
+    fn finish(&mut self, first: usize, rows: usize, cols: usize, closed: bool) {
+        let w = cols + 1;
+        let n = rows * w;
+        let mut sum: Vec<V3> = vec![v3(0.0, 0.0, 0.0); n];
+        for r in 0..rows - 1 {
+            for c in 0..cols {
+                let a = r * w + c;
+                for t in [[a, a + w, a + 1], [a + 1, a + w, a + w + 1]] {
+                    let p = [self.place_of(first + t[0]), self.place_of(first + t[1]), self.place_of(first + t[2])];
+                    let face = p[1].sub(p[0]).cross(p[2].sub(p[0]));
+                    for j in 0..3 { sum[t[j]] = sum[t[j]].add(face); }
+                    if face.len() > 1e-12 { for j in 0..3 { self.i.push((first + t[j]) as u32); } }
+                }
+            }
+        }
+        let mut vote = 0.0f32;
+        for r in 0..rows {
+            if closed {
+                // The first and last vertex of a row are the same point.
+                let s = sum[r * w].add(sum[r * w + cols]);
+                sum[r * w] = s; sum[r * w + cols] = s;
+            }
+            let mut middle = v3(0.0, 0.0, 0.0);
+            let mut all = v3(0.0, 0.0, 0.0);
+            for c in 0..w { middle = middle.add(self.place_of(first + r * w + c)); all = all.add(sum[r * w + c]); }
+            middle = middle.mul(1.0 / w as f32);
+            let mut wide = 0.0f32;
+            for c in 0..w {
+                let d = self.place_of(first + r * w + c).sub(middle);
+                wide = wide.max(d.len());
+                vote += d.dot(sum[r * w + c]);
+            }
+            // A row that is one point has one normal.
+            if wide < 1e-5 { for c in 0..w { sum[r * w + c] = all; } }
+        }
+        let sign = if vote < 0.0 { -1.0 } else { 1.0 };
+        for k in 0..n {
+            let m = sum[k].norm().mul(sign);
+            let o = (self.start_v + first + k) * FLOATS;
+            self.v[o + 3] = m.x; self.v[o + 4] = m.y; self.v[o + 5] = m.z;
+        }
+    }
+
+    fn egg(&mut self, at: V3, r: V3, rows: usize, cols: usize, look: Look) {
+        self.surface(rows, cols, true, &|u: f32, v: f32| {
+            let (a, b) = (u * PI, v * TAU);
+            at.add(v3(a.sin() * b.cos() * r.x, a.sin() * b.sin() * r.y, -a.cos() * r.z))
+        }, &|_u: f32, _v: f32| look);
+    }
+
+    /// A tube through `path`. `flat` is its width for a height of 1, and `ridge` makes an edge along its top, which is where `top` points.
+    #[inline(never)]
+    fn sweep(&mut self, path: &[V3], radii: &[f32], top: V3, flat: f32, ridge: f32, cols: usize, from: Look, to: Look) {
+        let first = self.next() as usize;
+        let n = path.len();
+        let mut up = top;
+        for a in 0..n {
+            let before = if a == 0 { 0 } else { a - 1 };
+            let after = if a + 1 == n { a } else { a + 1 };
+            let dir = path[after].sub(path[before]).norm();
+            if a == 0 && dir.dot(up).abs() > 0.97 { up = if dir.x.abs() < 0.7 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) }; }
+            let x = dir.cross(up).norm();
+            up = x.cross(dir).norm();
+            let l = from.to(to, a as f32 / (n - 1) as f32);
+            for c in 0..cols + 1 {
+                // The first corner points up, so that even three sides have an edge there.
+                let q = c as f32 / cols as f32 * TAU;
+                let s = q.cos().max(0.0);
+                let r = radii[a] * (1.0 + ridge * s * s * s * s);
+                self.vertex(path[a].add(x.mul(q.sin() * radii[a] * flat)).add(up.mul(q.cos() * r)), up, l);
+            }
+        }
+        self.finish(first, n, cols, true);
+    }
+
+    /// A horn from `a` to its tip `c`, bent towards `b`. It has rings near its root.
+    #[inline(never)]
+    fn horn(&mut self, a: V3, b: V3, c: V3, radius: f32, rows: usize, cols: usize, from: Look, to: Look) {
+        let mut path: Vec<V3> = Vec::new();
+        let mut radii: Vec<f32> = Vec::new();
+        for k in 0..rows {
+            let t = k as f32 / (rows - 1) as f32;
+            let ring = if rows > 7 && t < 0.75 { if k % 2 == 0 { 1.10 } else { 0.93 } } else { 1.0 };
+            path.push(bezier(a, b, c, t));
+            radii.push(radius * (1.0 - t).powf(0.72) * ring + radius * 0.02);
+        }
+        self.sweep(&path, &radii, v3(0.0, 1.0, 0.0), 1.0, 0.0, cols, from, to);
+    }
+
+    /// A closed skin around a spine, with round ends.
+    #[inline(never)]
+    fn hide(&mut self, spine: &Spine, rows: usize, cols: usize, size: f32, look: Look) {
+        self.surface(rows, cols, true, &|u: f32, v: f32| {
+            // The rows are closer at the ends, which makes them round.
+            let s = 0.5 - 0.5 * (u * PI).cos();
+            let round = (1.0 - (2.0 * s - 1.0).abs().powf(5.0)).max(0.0).sqrt();
+            // Locks of fur make the outline uneven.
+            let locks = if rows > 12 { 1.0 + 0.018 * (v * TAU * 7.0 + s * 9.0).sin() * (s * 41.0 + v * 11.0).sin() } else { 1.0 };
+            spine.skin(s, v * TAU, size * round * locks)
+        }, &|_: f32, _: f32| look);
+    }
+
+    /// An egg whose three axes are free. `z` is the axis that its rows go along.
+    fn tilted_egg(&mut self, at: V3, x: V3, y: V3, z: V3, rows: usize, cols: usize, looks: &dyn Fn(f32, f32) -> Look) {
+        self.surface(rows, cols, true, &|u: f32, v: f32| {
+            let (a, b) = (u * PI, v * TAU);
+            at.add(x.mul(a.sin() * b.cos())).add(y.mul(a.sin() * b.sin())).add(z.mul(-a.cos()))
+        }, looks);
+    }
+
+    /// Tufts of hair that lie along the back and stand out from its outline.
+    fn tufts(&mut self, spine: &Spine, rings: usize, around: usize, long: f32, wide: f32, stand: f32, from: f32, to: f32) {
+        for k in 0..rings {
+            for j in 0..around {
+                // Every second ring is turned by half a step, and no two tufts are the same.
+                let uneven = (k * 31 + j * 17) % 7;
+                let a = mix(-0.35, PI + 0.35, (j as f32 + 0.25 + 0.5 * (k % 2) as f32) / around as f32);
+                let s = mix(from, to, (k as f32 + uneven as f32 * 0.12) / rings as f32);
+                let root = spine.skin(s, a, 0.93);
+                let out = root.sub(spine.at(s)).norm();
+                let back = spine.at((s - 0.02).max(0.0)).sub(spine.at((s + 0.02).min(1.0))).norm();
+                let l = long * (0.7 + 0.1 * uneven as f32);
+                let tip = root.add(back.mul(l)).add(out.mul(l * stand));
+                // A flat lock with the normal of the skin under it, so that it is lit like the coat it belongs to.
+                let across = out.cross(back).norm();
+                let middle = root.lerp(tip, 0.55).add(out.mul(l * 0.10));
+                let n = out.add(back.mul(0.25)).norm();
+                let first = self.next();
+                for (p, w) in [(root, wide), (middle, wide * 0.75)] {
+                    for e in [-1.0f32, 1.0] { self.vertex(p.add(across.mul(w * e)), n.add(across.mul(0.35 * e)).norm(), FUR); }
+                }
+                self.vertex(tip, n, FUR);
+                for c in [0u32, 1, 2, 2, 1, 3, 2, 3, 4] { self.i.push(first + c); }
+            }
+        }
+    }
+
+    /// One rat of the swarm. All kinds have the same parts in other proportions.
+    fn rat(&mut self, kind: usize, f: Fine) {
+        let h = HIP;
+        let near = f.level == 0;
+        let (fat, long, ear, tail) = [(0.78f32, 1.06f32, 1.25f32, 1.0f32), (0.62, 1.16, 1.50, 1.15), (0.98, 1.04, 1.05, 0.95), (1.05, 1.04, 1.0, 1.05)][kind];
+        let hump = [0.0f32, 0.0, 0.07, 0.10][kind];
+        // The spines go from the back to the front, which turns "up" over, so the half heights are negative.
+        let trunk = Spine {
+            z: [-0.80, -0.64, -0.32, 0.02, 0.30, 0.52].map(|z: f32| z * long),
+            y: [h - 0.12, h - 0.08, h + 0.02, h + 0.01 + hump * 0.5, h - 0.03 + hump, h - 0.03],
+            w: [0.09, 0.24, 0.31, 0.27, 0.225, 0.14].map(|w: f32| w * fat),
+            h: [0.09, 0.23, 0.30, 0.255, 0.225, 0.15].map(|w: f32| -w * (0.30 + 0.62 * fat)),
+        };
+        let snout = if kind == 1 { 0.86 } else { 1.0 };
+        let at = 0.36 * (long - 1.0);
+        let head = Spine {
+            z: [0.36, 0.50, 0.64, 0.78, 0.90, 0.99].map(|z: f32| z + at),
+            y: [h + 0.01, h + 0.04, h + 0.02, h - 0.035, h - 0.08, h - 0.10],
+            w: [0.13, 0.165, 0.150, 0.105, 0.070, 0.035].map(|w: f32| w * snout * (0.78 + 0.22 * fat)),
+            h: [0.13, 0.155, 0.140, 0.098, 0.064, 0.034].map(|w: f32| -w * snout),
+        };
+        self.hide(&trunk, f.rows, f.cols, if near { 1.0 } else { 1.04 }, FUR);
+        self.hide(&head, if near { f.rows } else { f.rows - 1 }, if f.level == 2 { f.cols - 1 } else { f.cols }, if near { 1.0 } else { 1.04 }, FUR);
+        self.rat_head(kind, at, snout, ear, f);
+        if near {
+            let (length, wide, stand) = [(0.15f32, 0.030f32, 0.02f32), (0.12, 0.025, 0.02), (0.21, 0.036, 0.13), (0.24, 0.026, 0.26)][kind];
+            let (rings, around) = if kind == 3 { (17, 19) } else { (12, 13) };
+            self.tufts(&trunk, rings, around, length, wide, stand, 0.10, 0.93);
+            self.tufts(&head, 4, 9, length * 0.62, wide * 0.7, stand * 0.8, 0.05, 0.42);
+        }
+        for p in 0..2 {
+            for s in 0..2 { self.rat_leg(if s == 0 { -1.0 } else { 1.0 }, hip_z(kind, p), p == 1, (1 + p * 2 + s) as f32, fat, f); }
+        }
+        self.rat_tail(v3(0.0, h - 0.11, -0.76 * long), tail, 0.0, 0.052 * (0.6 + 0.4 * fat), f);
+        if kind == 3 {
+            // A rat king: three tails, and spines of bone along its back.
+            for side in [-1.0f32, 1.0] { self.rat_tail(v3(side * 0.07, h - 0.10, -0.74), 0.86, side * 0.55, 0.046, f); }
+            let count = [9usize, 5, 3][f.level];
+            for k in 0..count {
+                let s = mix(0.16, 0.92, (k as f32 + 0.5) / count as f32);
+                let a = trunk.skin(s, PI * 0.5, 0.94);
+                let size = 0.15 + 0.17 * (s * PI).sin();
+                self.horn(a, a.add(v3(0.0, size * 0.7, -size * 0.1)), a.add(v3(0.0, size, -size * 0.75)), 0.042, [8, 3, 2][f.level], if near { 9 } else { 3 }, HORN_ROOT, HORN);
+            }
+        }
+    }
+
+    fn rat_head(&mut self, kind: usize, at: f32, snout: f32, ear: f32, f: Fine) {
+        let h = HIP;
+        let near = f.level == 0;
+        for side in [-1.0f32, 1.0] {
+            // The ear is a thin shell that looks to the front and the side: bare skin inside, fur behind.
+            let r = 0.115 * ear;
+            let face = v3(side * 0.42, 0.20, 0.88).norm();
+            let up = v3(side * 0.30, 0.95, -0.20).norm();
+            let across = up.cross(face).norm();
+            let up = face.cross(across).norm();
+            let root = v3(side * 0.125 * snout, h + 0.155 + r * 0.45, 0.49 + at);
+            if f.level == 2 {
+                let (a, b) = (across.mul(r * 1.1), up.mul(r * 1.35));
+                self.triangle(root.sub(a), root.add(a), root.add(b), face, SKIN);
+            } else {
+                // The middle lies deeper than the rim.
+                let (rows, cols) = if near { (12, 18) } else { (5, 7) };
+                self.surface(rows, cols, true, &|u: f32, v: f32| {
+                    let b = v * TAU;
+                    let front = u > 0.5;
+                    let out = if front { (1.0 - u) * 2.0 } else { u * 2.0 };
+                    let round = (out * PI * 0.5).sin();
+                    let deep = (1.0 - round * round) * r * 0.42 + if front { -0.006 } else { 0.012 };
+                    root.add(across.mul(b.cos() * r * 0.92 * round)).add(up.mul(b.sin() * r * 1.08 * round)).sub(face.mul(deep))
+                }, &|u: f32, _: f32| if u > 0.5 { SKIN } else { look(0.0, 0.0, 0.0, -0.45) });
+            }
+            let size = if kind == 3 { 0.040 } else { 0.033 };
+            let eye = v3(side * 0.112 * snout, h + 0.075, 0.70 + at);
+            if near {
+                // Lids of skin hold the bead.
+                self.egg(eye.sub(v3(side * size * 0.28, 0.0, 0.0)), v3(size * 1.10, size * 1.12, size * 1.25), 8, 12, look(0.0, 0.55, 0.0, -0.8));
+                self.egg(eye, v3(size, size, size * 1.05), 10, 14, EYE);
+            } else { self.egg(eye, v3(size * 1.15, size * 1.15, size * 1.2), 3, 4, EYE); }
+        }
+        if f.level == 2 {
+            // One pale tip stands for the nose and the teeth.
+            self.triangle(v3(-0.03, h - 0.09, 0.98 + at), v3(0.03, h - 0.09, 0.98 + at), v3(0.0, h - 0.14, 1.01 + at), v3(0.0, 0.0, 1.0), SKIN);
+            return;
+        }
+        let (rows, cols) = if near { (9, 12) } else { (3, 5) };
+        self.egg(v3(0.0, h - 0.088, 0.995 + at), v3(0.032, 0.026, 0.026), rows, cols, SKIN);
+        // The lower jaw, open a little, and the two pairs of teeth that never stop growing.
+        self.egg(v3(0.0, h - 0.155, 0.80 + at), v3(0.062 * snout, 0.036, 0.135), if near { 9 } else { 4 }, if near { 12 } else { 5 }, FUR);
+        let bite = if kind == 3 { 2.0 } else if kind == 2 { 1.35 } else { 1.0 };
+        for side in [-1.0f32, 1.0] {
+            let a = v3(side * 0.013 * bite, h - 0.115, 0.955 + at);
+            self.horn(a, a.add(v3(0.0, -0.035 * bite, 0.016)), a.add(v3(0.0, -0.070 * bite, 0.004)), 0.013 * bite, if near { 5 } else { 2 }, if near { 6 } else { 3 }, HORN, HORN);
+            if !near { continue; }
+            let a = v3(side * 0.010 * bite, h - 0.165, 0.915 + at);
+            self.horn(a, a.add(v3(0.0, 0.02 * bite, 0.018)), a.add(v3(0.0, 0.042 * bite, 0.022)), 0.010 * bite, 4, 5, HORN, HORN);
+            // Cheeks and whiskers.
+            self.egg(v3(side * 0.038 * snout, h - 0.095, 0.93 + at), v3(0.036, 0.032, 0.050), 7, 10, FUR);
+            for k in 0..4 {
+                let q = k as f32 - 1.5;
+                let a = v3(side * 0.060 * snout, h - 0.085 - 0.010 * q, 0.93 + at);
+                self.sweep(&[a, a.add(v3(side * 0.12, 0.035 - q * 0.018, -0.02 + q * 0.012)), a.add(v3(side * 0.25, 0.010 - q * 0.060, -0.09 + q * 0.02))], &[0.0045, 0.0035, 0.001], v3(0.0, 1.0, 0.0), 1.0, 0.0, 3, look(0.0, 0.0, 0.0, 0.6), HORN);
+            }
+        }
+    }
+
+    /// A leg under the body. `hind` legs have a thick thigh and a long foot.
+    fn rat_leg(&mut self, side: f32, z: f32, hind: bool, limb: f32, fat: f32, f: Fine) {
+        let h = HIP;
+        let x = side * fat;
+        let p = if hind {
+            [v3(x * 0.20, h - 0.06, z), v3(x * 0.27, 0.27, z + 0.17), v3(x * 0.25, 0.115, z - 0.10), v3(x * 0.27, 0.03, z + 0.09)]
+        } else {
+            [v3(x * 0.15, h - 0.08, z), v3(x * 0.21, 0.27, z - 0.10), v3(x * 0.20, 0.11, z + 0.02), v3(x * 0.21, 0.03, z + 0.09)]
+        };
+        let back = v3(0.0, 0.3, if hind { 1.0 } else { -1.0 }).norm();
+        let (l0, l1, l2, l3) = (FUR.on(limb, 0.0), FUR.on(limb, 0.45), look(limb, 0.75, 0.0, -0.6), SKIN.on(limb, 1.0));
+        if f.level == 2 {
+            self.sweep(&[p[0], p[1], v3(p[3].x, 0.0, p[3].z)], &[0.13, 0.085, 0.045], back, 0.8, 0.0, 3, l0, l3);
+            return;
+        }
+        let near = f.level == 0;
+        let sides = if near { 10 } else { 4 };
+        let thigh = if hind { v3(0.115, 0.185, 0.185) } else { v3(0.085, 0.145, 0.115) };
+        let middle = p[0].lerp(p[1], 0.42);
+        self.tilted_egg(middle, v3(thigh.x * fat.sqrt(), 0.0, 0.0), v3(0.0, 0.0, thigh.z), v3(0.0, thigh.y, 0.0), if near { 12 } else { 4 }, if near { 16 } else { 5 }, &|u: f32, _: f32| FUR.on(limb, 0.45 - 0.45 * u));
+        self.sweep(&[p[1].lerp(p[0], 0.25), p[1], p[1].lerp(p[2], 0.55), p[2]], &[0.070, 0.062, 0.044, 0.034], back, 0.9, 0.0, sides, l1, l2);
+        self.sweep(&[p[2].lerp(p[1], 0.1), p[2], p[2].lerp(p[3], 0.6), p[3].add(v3(0.0, -0.006, 0.05))], &[0.030, 0.036, 0.034, 0.018], v3(0.0, 1.0, 0.0), 1.3, 0.0, sides, l2, l3);
+        if !near { return; }
+        for k in 0..4 {
+            let q = k as f32 - 1.5;
+            let a = p[3].add(v3(q * 0.022, -0.004, 0.035));
+            let tip = v3(a.x + q * 0.034, 0.004, a.z + 0.105 - q.abs() * 0.014);
+            self.sweep(&[a, a.lerp(tip, 0.45).add(v3(0.0, 0.012, 0.0)), a.lerp(tip, 0.78)], &[0.013, 0.012, 0.009], v3(0.0, 1.0, 0.0), 1.0, 0.0, 6, l3, l3);
+            self.horn(a.lerp(tip, 0.74), a.lerp(tip, 0.95).add(v3(0.0, 0.010, 0.0)), tip.add(v3(0.0, 0.0, 0.012)), 0.008, 4, 5, HORN.on(limb, 1.0), HORN.on(limb, 1.0));
+        }
+    }
+
+    /// A bare tail with rings. It rises behind the body, so that one sees it over the back of a rat that comes nearer.
+    fn rat_tail(&mut self, root: V3, long: f32, aside: f32, thick: f32, f: Fine) {
+        let rows = [30usize, 7, 4][f.level];
+        let mut path: Vec<V3> = Vec::new();
+        let mut radii: Vec<f32> = Vec::new();
+        for k in 0..rows {
+            let t = k as f32 / (rows - 1) as f32;
+            let y = root.y - 0.14 * smooth(0.0, 0.35, t) + 0.66 * smooth(0.25, 1.0, t);
+            path.push(v3(root.x + aside * t + 0.07 * (t * 5.0).sin() * long, y, root.z - 1.25 * long * t));
+            let ring = if f.level == 0 { 1.0 + 0.05 * (k % 2) as f32 } else { 1.0 };
+            radii.push(thick * (1.0 - 0.86 * t) * ring);
+        }
+        self.sweep(&path, &radii, v3(0.0, 1.0, 0.0), 1.0, 0.0, [10, 5, 3][f.level], SKIN.on(10.0, 0.0), SKIN.on(10.0, 1.0));
+    }
+
+    /// A creature of the swarm. `detail` is 0 for the nearest model and 2 for the farthest.
+    pub fn creature(&mut self, kind: usize, detail: usize) -> Range {
+        self.begin();
+        let f = if kind == 3 {
+            [Fine { rows: 34, cols: 36, level: 0 }, Fine { rows: 12, cols: 14, level: 1 }, Fine { rows: 7, cols: 8, level: 2 }][detail]
+        } else {
+            [Fine { rows: 20, cols: 22, level: 0 }, Fine { rows: 7, cols: 8, level: 1 }, Fine { rows: 5, cols: 6, level: 2 }][detail]
+        };
+        self.rat(kind, f);
+        self.end()
+    }
+
+    // ------------------------------------------------------------ stones, crystals and bones
+
+    /// A ball cut by planes. The edges between the planes are worn round, and `t` says how near an edge is.
+    #[inline(never)]
+    fn cut(&mut self, planes: &[(V3, f32)], size: V3, sharp: f32, rough: f32, rows: usize, cols: usize) {
+        let reach = |d: V3| -> (f32, f32) {
+            let (mut first, mut second, mut sum) = (9.0f32, 9.0f32, 0.0f32);
+            for (n, far) in planes.iter() {
+                let k = d.dot(*n);
+                if k < 0.05 { continue; }
+                let r = *far / k;
+                if r < first { second = first; first = r; } else if r < second { second = r; }
+                sum += (-(r - 0.8) * sharp).exp();
+            }
+            let layers = (d.y * 17.0 + (d.x * 3.0).sin() + (d.z * 4.0).sin()).sin();
+            let bumps = (d.x * 9.0 + d.y * 5.0).sin() * (d.z * 8.0 - d.y * 6.0).sin();
+            (0.8 - sum.ln() / sharp + rough * (0.35 * layers + 0.65 * bumps), second - first)
+        };
+        self.surface(rows, cols, true, &|u: f32, v: f32| {
+            let (a, b) = (u * PI, v * TAU);
+            let d = v3(a.sin() * b.cos(), a.cos(), a.sin() * b.sin());
+            let r = reach(d).0;
+            v3(d.x * r * size.x, d.y * r * size.y, d.z * r * size.z)
+        }, &|u: f32, v: f32| {
+            let (a, b) = (u * PI, v * TAU);
+            let d = v3(a.sin() * b.cos(), a.cos(), a.sin() * b.sin());
+            look(0.0, (1.0 - reach(d).1 * 9.0).max(0.0), 0.0, 0.0)
+        });
+    }
+
+    pub fn rock(&mut self, seed: u64, size: V3, cuts: usize) -> Range {
+        self.begin();
+        let mut rng = Rng::new(seed);
+        let mut planes: Vec<(V3, f32)> = Vec::new();
+        for _ in 0..cuts { let d = rng.dir(); planes.push((d, rng.range(0.62, 0.95))); }
+        planes.push((v3(0.1, 1.0, 0.05).norm(), 0.9));
+        // Planes on all sides, so that no direction is left open.
+        for d in [v3(1.0, 0.0, 0.0), v3(-1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0), v3(0.0, -1.0, 0.0)] { planes.push((d, 1.05)); }
+        self.cut(&planes, size, 70.0, 0.010, 36, 48);
+        self.end()
+    }
+
+    /// A broken piece of stone: flat sides that meet in sharp edges.
+    pub fn shard(&mut self, seed: u64, size: [f32; 3]) -> Range {
+        self.begin();
+        let mut rng = Rng::new(seed);
+        let mut planes: Vec<(V3, f32)> = Vec::new();
+        for d in [v3(1.0, 0.0, 0.0), v3(-1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, -1.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0)] {
+            planes.push((d.add(rng.dir().mul(0.26)).norm(), rng.range(0.80, 0.98)));
+        }
+        for _ in 0..8 { let d = rng.dir(); planes.push((d, rng.range(0.92, 1.16))); }
+        for a in 0..planes.len() {
+            let (n, far) = planes[a];
+            // A large square on this plane, which the other planes cut.
+            let s = n.cross(if n.y.abs() < 0.8 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }).norm();
+            let t = n.cross(s);
+            let mut ring: Vec<V3> = Vec::new();
+            for (i, j) in [(-4.0f32, -4.0f32), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)] { ring.push(n.mul(far).add(s.mul(i)).add(t.mul(j))); }
+            for b in 0..planes.len() {
+                if a == b { continue; }
+                let (m, near) = planes[b];
+                let old = std::mem::take(&mut ring);
+                for k in 0..old.len() {
+                    let (p, q) = (old[k], old[(k + 1) % old.len()]);
+                    let (dp, dq) = (m.dot(p) - near, m.dot(q) - near);
+                    if dp <= 0.0 { ring.push(p); }
+                    if (dp < 0.0 && dq > 0.0) || (dp > 0.0 && dq < 0.0) { ring.push(p.lerp(q, dp / (dp - dq))); }
+                }
+            }
+            let grow = |p: V3| v3(p.x * size[0], p.y * size[1], p.z * size[2]);
+            let out = v3(n.x / size[0], n.y / size[1], n.z / size[2]);
+            for k in 1..ring.len().max(2) - 1 { self.triangle(grow(ring[0]), grow(ring[k]), grow(ring[k + 1]), out, look(0.0, 0.0, 0.0, 0.0)); }
+        }
+        self.end()
+    }
+
+    /// A rat for the far swarm, with as few triangles as it can have. The shader gives each kind its proportions.
+    pub fn far_creature(&mut self) -> Range {
+        self.begin();
+        let h = HIP;
+        let egg = |mid: V3, size: V3, down: f32| move |u: f32, v: f32| -> V3 {
+            let (a, b) = (u * PI, v * TAU);
+            v3(mid.x + a.sin() * b.sin() * size.x, mid.y + a.sin() * b.cos() * size.y - down * (1.0 - a.cos()) * 0.5, mid.z - a.cos() * size.z)
+        };
+        self.surface(5, 6, true, &egg(v3(0.0, h - 0.02, -0.16), v3(0.235, 0.24, 0.72), 0.0), &|_: f32, _: f32| FUR);
+        self.surface(3, 5, true, &egg(v3(0.0, h + 0.06, 0.66), v3(0.16, 0.165, 0.40), 0.16), &|_: f32, _: f32| FUR);
+        for side in [-1.0f32, 1.0] {
+            let root = v3(side * 0.15, h + 0.17, 0.50);
+            self.triangle(root.add(v3(0.125, 0.0, 0.0)), root.sub(v3(0.125, 0.0, 0.0)), root.add(v3(side * 0.09, 0.26, -0.03)), v3(0.0, 0.4, 1.0), SKIN);
+            self.triangle(v3(side * 0.07, h + 0.14, 0.76), v3(side * 0.15, h + 0.12, 0.66), v3(side * 0.12, h + 0.04, 0.80), v3(0.0, 0.5, 1.0), look(0.0, 0.0, 2.5, 0.0));
+        }
+        let strip = |pool: &mut Pool, points: &[(V3, f32, f32)], limb: f32, across: V3, n: V3, shades: [f32; 2]| {
+            let first = pool.next();
+            for (q, wide, t) in points {
+                for e in [-1.0f32, 1.0] { pool.vertex(q.add(across.mul(wide * e)), n, look(limb, *t, 0.0, mix(shades[0], shades[1], *t))); }
+            }
+            for k in 0..points.len() as u32 - 1 { for c in [0u32, 1, 2, 2, 1, 3] { pool.i.push(first + k * 2 + c); } }
+        };
+        for p in 0..2 {
+            for s in 0..2 {
+                let side = if s == 0 { -1.0f32 } else { 1.0 };
+                let z = if p == 0 { 0.32 } else { -0.46 };
+                strip(self, &[(v3(side * 0.22, h - 0.10, z), 0.12, 0.0), (v3(side * 0.25, 0.0, z + 0.05), 0.06, 1.0)], (1 + p * 2 + s) as f32, v3(side * 0.3, 0.0, 1.0), v3(side * 0.8, 0.5, 0.2).norm(), [0.0, -1.0]);
+            }
+        }
+        strip(self, &[(v3(0.0, h - 0.10, -0.78), 0.075, 0.0), (v3(0.06, h - 0.04, -1.30), 0.055, 0.5), (v3(-0.05, h + 0.46, -1.95), 0.026, 1.0)], 10.0, v3(1.0, 0.5, 0.0), v3(0.0, 1.0, 0.1).norm(), [-1.0, -1.0]);
+        self.end()
+    }
+
+    /// The same rat with a third of the triangles, for where it is twenty pixels long.
+    pub fn far_light_creature(&mut self) -> Range {
+        self.begin();
+        let h = HIP;
+        // Two rings of four corners between the rump and the nose.
+        let first = self.next();
+        self.vertex(v3(0.0, h - 0.06, -0.82), v3(0.0, 0.2, -1.0).norm(), FUR);
+        for (z, y, wide, high, slope) in [(-0.34f32, h, 0.24f32, 0.25f32, -0.35f32), (0.42, h + 0.05, 0.165, 0.18, 0.45)] {
+            for k in 0..4 {
+                let a = (k as f32 + 0.5) * PI * 0.5;
+                self.vertex(v3(a.cos() * wide * 1.25, y + a.sin() * high * 1.25, z), v3(a.cos(), a.sin(), slope).norm(), FUR);
+            }
+        }
+        self.vertex(v3(0.0, h - 0.08, 1.02), v3(0.0, 0.35, 1.0).norm(), FUR);
+        for k in 0..4u32 {
+            let (a, b) = (1 + k, 1 + (k + 1) % 4);
+            for c in [0, a, b, a, a + 4, b, b, a + 4, b + 4, a + 4, 9, b + 4] { self.i.push(first + c); }
+        }
+        for side in [-1.0f32, 1.0] {
+            let root = v3(side * 0.16, h + 0.17, 0.50);
+            self.triangle(root.add(v3(0.12, 0.0, 0.0)), root.sub(v3(0.12, 0.0, 0.0)), root.add(v3(side * 0.09, 0.27, -0.03)), v3(0.0, 0.4, 1.0), SKIN);
+        }
+        for p in 0..2 {
+            for s in 0..2 {
+                let side = if s == 0 { -1.0f32 } else { 1.0 };
+                let z = if p == 0 { 0.32 } else { -0.46 };
+                let (limb, n) = ((1 + p * 2 + s) as f32, v3(side * 0.8, 0.5, 0.2).norm());
+                let first = self.next();
+                self.vertex(v3(side * 0.22, h - 0.06, z - 0.14), n, look(limb, 0.0, 0.0, 0.0));
+                self.vertex(v3(side * 0.22, h - 0.06, z + 0.14), n, look(limb, 0.0, 0.0, 0.0));
+                self.vertex(v3(side * 0.26, 0.0, z + 0.08), n, look(limb, 1.0, 0.0, 0.0));
+                for c in 0..3u32 { self.i.push(first + c); }
+            }
+        }
+        let n = v3(0.0, 1.0, 0.1).norm();
+        let first = self.next();
+        for (q, wide) in [(v3(0.0, h - 0.08, -0.72), 0.075f32), (v3(0.06, h - 0.02, -1.30), 0.055)] {
+            for e in [-1.0f32, 1.0] { self.vertex(q.add(v3(wide * e, wide * e * 0.5, 0.0)), n, look(10.0, 0.5, 0.0, -1.0)); }
+        }
+        self.vertex(v3(-0.05, h + 0.48, -1.95), n, look(10.0, 1.0, 0.0, -1.0));
+        for c in [0u32, 1, 2, 2, 1, 3, 2, 3, 4] { self.i.push(first + c); }
+        self.end()
+    }
+
+    /// A stone that someone carved long ago: four sides, a broken top, and a foot of rubble.
+    pub fn monolith(&mut self) -> Range {
+        self.begin();
+        let mut planes: Vec<(V3, f32)> = Vec::new();
+        for (x, z) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            planes.push((v3(x, 0.17, z).norm(), 0.80));
+        }
+        planes.push((v3(0.42, 1.0, 0.12).norm(), 0.90));
+        planes.push((v3(-0.75, 0.80, -0.25).norm(), 0.97));
+        planes.push((v3(0.55, 0.12, 0.62).norm(), 1.00));
+        planes.push((v3(-0.60, 0.10, 0.62).norm(), 1.02));
+        planes.push((v3(0.0, -1.0, 0.0), 0.9));
+        self.cut(&planes, v3(0.80, 4.6, 0.58), 50.0, 0.006, 80, 64);
+        let mut rng = Rng::new(91);
+        for k in 0..7 {
+            let first = self.next() as usize;
+            let mut planes: Vec<(V3, f32)> = Vec::new();
+            for _ in 0..12 { let d = rng.dir(); planes.push((d, rng.range(0.66, 0.95))); }
+            for d in [v3(1.0, 0.0, 0.0), v3(-1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0), v3(0.0, 1.0, 0.0), v3(0.0, -1.0, 0.0)] { planes.push((d, 1.05)); }
+            let s = rng.range(0.16, 0.42);
+            self.cut(&planes, v3(s * 1.2, s * 0.8, s), 60.0, 0.01, 14, 18);
+            let a = k as f32 / 7.0 * TAU + rng.range(-0.3, 0.3);
+            self.shift(first, v3(a.sin() * rng.range(0.95, 1.35), 0.20, a.cos() * rng.range(0.75, 1.15)));
+        }
+        self.end()
+    }
+
+    fn shift(&mut self, first: usize, by: V3) {
+        let mut o = (self.start_v + first) * FLOATS;
+        while o < self.v.len() {
+            self.v[o] += by.x; self.v[o + 1] += by.y; self.v[o + 2] += by.z;
+            o += FLOATS;
+        }
+    }
+
+    /// Turns the vertices from `first` on around Z, moves them, and mirrors them if `side` is -1.
+    fn place(&mut self, first: usize, roll: f32, at: V3, side: f32) {
+        let (c, s) = (roll.cos(), roll.sin());
+        let mut o = (self.start_v + first) * FLOATS;
+        while o < self.v.len() {
+            for (k, move_by) in [(0usize, at), (3, v3(0.0, 0.0, 0.0))] {
+                let (x, y) = (self.v[o + k], self.v[o + k + 1]);
+                self.v[o + k] = (x * c - y * s + move_by.x) * side;
+                self.v[o + k + 1] = x * s + y * c + move_by.y;
+                self.v[o + k + 2] += move_by.z;
+            }
+            o += FLOATS;
+        }
+    }
+
+    /// A cut crystal from `low` to `tip`: a prism with six sides, and points at both ends.
+    fn crystal(&mut self, low: V3, tip: V3, r: f32, l: Look) {
+        let axis = tip.sub(low).norm();
+        let x = axis.cross(if axis.y.abs() > 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }).norm();
+        let y = axis.cross(x);
+        let at = |c: usize, t: f32, k: f32| {
+            let a = c as f32 / 6.0 * TAU;
+            // The sides are not all the same width.
+            let w = 1.0 + 0.16 * ((c % 6) as f32 * 2.4).sin();
+            low.lerp(tip, t).add(x.mul(a.cos() * r * k * w)).add(y.mul(a.sin() * r * k * w))
+        };
+        for c in 0..6 {
+            let (top, foot) = (0.66 + 0.05 * (c as f32 * 1.9).sin(), 0.20);
+            let p = [at(c, foot, 0.82), at(c + 1, foot, 0.82), at(c, 0.64, 1.0), at(c + 1, 0.64, 1.0), at(c, top + 0.09, 0.62), at(c + 1, 0.75, 0.62)];
+            let out = p[2].add(p[3]).mul(0.5).sub(low.lerp(tip, 0.64));
+            let (a, b) = (Look { t: 0.0, ..l }, Look { t: 1.0, ..l });
+            self.triangle(low, p[0], p[1], out, a);
+            self.triangle(p[0], p[1], p[2], out, a); self.triangle(p[1], p[3], p[2], out, a);
+            self.triangle(p[2], p[3], p[4], out, b); self.triangle(p[3], p[5], p[4], out, b);
+            self.triangle(p[4], p[5], tip, out, b);
+        }
+    }
+
+    pub fn gem(&mut self) -> Range {
+        self.begin();
+        let l = look(0.0, 0.0, 1.0, 0.0);
+        self.crystal(v3(0.0, -0.36, 0.0), v3(0.0, 0.40, 0.0), 0.145, l);
+        self.crystal(v3(0.06, -0.26, 0.02), v3(0.23, 0.16, 0.05), 0.070, l);
+        self.crystal(v3(-0.05, -0.28, -0.03), v3(-0.19, 0.08, -0.09), 0.058, l);
+        self.end()
+    }
+
+    /// The bones of something huge that died here. Its back still stands, and its tail and neck lie on the ground.
+    pub fn bones(&mut self) -> Range {
+        self.begin();
+        let y = [0.6f32, 1.6, 6.8, 11.8, 12.9, 11.0, 5.6, 1.2];
+        let z = [-36.0f32, -28.0, -19.0, -10.0, 0.0, 9.0, 17.0, 23.0];
+        let bone = SHELL;
+        let at = |s: f32| v3(1.2 * (s * 7.0).sin(), curve(&y, s), curve(&z, s));
+        let along = |s: f32| at((s + 0.01).min(1.0)).sub(at((s - 0.01).max(0.0))).norm();
+        let count = 34;
+        for k in 0..count {
+            let s = (k as f32 + 0.5) / count as f32;
+            let (p, d) = (at(s), along(s));
+            let side = v3(0.0, 1.0, 0.0).cross(d).norm();
+            let up = d.cross(side).norm();
+            let size = 0.42 + 0.75 * (s * PI).sin();
+            let half = d.mul(0.72);
+            // The body of the vertebra is thin in the middle.
+            self.sweep(&[p.sub(half), p.sub(half.mul(0.9)), p.sub(half.mul(0.4)), p.add(half.mul(0.4)), p.add(half.mul(0.9)), p.add(half)],
+                &[size * 0.55, size * 0.95, size * 0.68, size * 0.68, size * 0.95, size * 0.55], up, 1.05, 0.0, 12, bone, bone);
+            let long = size * (1.3 + 1.9 * (s * PI).sin()) * (1.0 + 0.10 * (k as f32 * 2.7).sin());
+            let b = p.add(up.mul(size * 0.5));
+            self.sweep(&[b, b.add(up.mul(long * 0.35)).sub(d.mul(0.12)), b.add(up.mul(long * 0.8)).sub(d.mul(0.5)), b.add(up.mul(long)).sub(d.mul(0.75))],
+                &[size * 0.62, size * 0.38, size * 0.46, size * 0.20], d, 0.32, 0.0, 10, bone, bone);
+            for q in [-1.0f32, 1.0] {
+                let o = side.mul(q);
+                let b = p.add(up.mul(size * 0.35));
+                self.sweep(&[b, b.add(o.mul(size * 1.1)).add(up.mul(size * 0.25)), b.add(o.mul(size * 1.75)).add(up.mul(size * 0.30)).sub(d.mul(0.2))],
+                    &[size * 0.40, size * 0.24, size * 0.30], d, 0.7, 0.0, 8, bone, bone);
+            }
+        }
+        // The ribs hang from the back, and some are broken.
+        for k in 0..10 {
+            let s = 0.335 + 0.043 * k as f32;
+            let (p, d) = (at(s), along(s));
+            let wide = 5.4 + 3.6 * ((k as f32 + 1.0) / 11.0 * PI).sin();
+            for q in [-1.0f32, 1.0] {
+                let cut_at = if (k == 2 && q > 0.0) || (k == 7 && q < 0.0) { 0.52 } else if k == 5 && q > 0.0 { 0.74 } else { 1.0 };
+                let rows = 22;
+                let mut path: Vec<V3> = Vec::new();
+                let mut radii: Vec<f32> = Vec::new();
+                for j in 0..rows {
+                    let t = j as f32 / (rows - 1) as f32 * cut_at;
+                    let a = t * 2.35;
+                    let x = wide * (0.10 + 0.90 * (a.min(2.6)).sin().max(0.0).powf(0.8) * (1.0 - 0.12 * t));
+                    let drop = (1.0 - (a * 0.96).cos()) * 0.5 / 0.82;
+                    path.push(v3(p.x + q * x, mix(p.y + 0.2, -0.6, drop), p.z - d.z * 0.2 - 3.4 * t * t + 0.35 * (k as f32 * 1.7).sin() * t));
+                    let head = (1.0 - t * 14.0).max(0.0);
+                    let mut r = 0.40 + 0.20 * (t * 3.0).min(1.0) - 0.34 * t * t + 0.22 * head;
+                    if cut_at < 1.0 && j + 2 >= rows { r *= if j + 1 == rows { 0.25 } else { 0.85 }; }
+                    radii.push(r);
+                }
+                self.sweep(&path, &radii, d, 0.55, 0.25, 12, bone, look(0.0, 0.0, 0.0, 0.25));
+            }
+        }
+        // Shoulder blades.
+        for q in [-1.0f32, 1.0] {
+            self.surface(10, 14, true, &|u: f32, v: f32| {
+                let (a, w) = (v * TAU, 0.9 + 1.9 * u * (1.35 - u));
+                let end = (1.0 - (2.0 * u - 1.0).abs().powf(8.0)).max(0.0).sqrt();
+                v3(q * (7.0 + 1.6 * (u * PI).sin() + a.sin() * 0.22 * end), 3.4 + 7.0 * u, 11.2 - 2.2 * u + a.cos() * w * end)
+            }, &|_u: f32, _v: f32| bone);
+        }
+        self.end()
+    }
+
+    /// The skull of the same animal, half sunk in the ground.
+    pub fn skull(&mut self) -> Range {
+        self.begin();
+        let (y, w, h) = ([1.9f32, 2.3, 2.5, 2.2, 1.75, 1.4, 1.25, 1.1], [0.9f32, 1.75, 1.95, 1.50, 1.05, 0.92, 0.85, 0.45], [0.9f32, 1.45, 1.55, 1.15, 0.78, 0.66, 0.60, 0.30]);
+        let hole = |u: f32, a: f32, at_u: f32, at_a: f32, wide: f32, tall: f32| {
+            let (p, q) = ((u - at_u) / wide, (a - at_a) / tall);
+            (1.0 - (p * p + q * q)).max(0.0)
+        };
+        let deep = |u: f32, v: f32| {
+            let a = v * TAU;
+            // Both sides are the same: `b` is 0 at the side and more towards the top.
+            let b = if a < PI * 0.5 || a > PI * 1.5 { if a > PI { a - TAU } else { a } } else { PI - a };
+            let eye = hole(u, b, 0.40, 0.38, 0.085, 0.42).sqrt();
+            let nose = hole(u, b, 0.87, 0.75, 0.05, 0.40).sqrt();
+            let side = hole(u, b, 0.17, 0.25, 0.09, 0.45).sqrt();
+            let brow = (1.0 - ((u - 0.375) / 0.13).abs()).max(0.0) * (1.0 - ((b - 0.95) / 0.35).abs()).max(0.0);
+            let cheek = (1.0 - ((u - 0.40) / 0.22).abs()).max(0.0) * (1.0 - ((b + 0.25) / 0.30).abs()).max(0.0);
+            (eye, nose, side, brow, cheek)
+        };
+        self.surface(72, 72, true, &|u: f32, v: f32| {
+            let a = v * TAU;
+            let d = deep(u, v);
+            let end = (1.0 - (2.0 * u - 1.0).abs().powf(9.0)).max(0.0).sqrt();
+            let k = end * (1.0 - 0.55 * d.0 - 0.38 * d.1 - 0.30 * d.2 + 0.22 * d.3 + 0.20 * d.4);
+            let low = if a.sin() < 0.0 { 0.55 } else { 1.0 };
+            v3(a.cos() * curve(&w, u) * k, curve(&y, u) + a.sin() * curve(&h, u) * low * k, -2.6 + 8.6 * u)
+        }, &|u: f32, v: f32| {
+            let d = deep(u, v);
+            look(0.0, 0.0, 0.0, -(d.0 + d.1 + d.2).min(1.0))
+        });
+        // The lower jaw has slid to one side.
+        for q in [-1.0f32, 1.0] {
+            let p = [v3(q * 1.75, 1.3, -0.6), v3(q * 1.80, 0.55, 0.6), v3(q * 1.35 + 0.15, 0.30, 2.6), v3(q * 0.95 + 0.3, 0.28, 4.6), v3(0.38 + q * 0.12, 0.35, 5.9)];
+            let mut path: Vec<V3> = Vec::new();
+            let mut radii: Vec<f32> = Vec::new();
+            for k in 0..17 {
+                let t = k as f32 / 16.0;
+                let c = |f: &dyn Fn(V3) -> f32| curve(&[f(p[0]), f(p[1]), f(p[2]), f(p[3]), f(p[4])], t);
+                path.push(v3(c(&|m: V3| m.x), c(&|m: V3| m.y), c(&|m: V3| m.z)));
+                radii.push(curve(&[0.34, 0.62, 0.44, 0.36, 0.26], t));
+            }
+            self.sweep(&path, &radii, v3(0.0, 1.0, 0.0), 0.5, 0.0, 12, SHELL, SHELL);
+            // Teeth: large ones at the front, and smaller ones behind.
+            for k in 0..11 {
+                let u = 0.56 + 0.037 * k as f32;
+                let x = q * curve(&w, u) * 0.93;
+                let foot = v3(x, curve(&y, u) - curve(&h, u) * 0.16, -2.6 + 8.6 * u);
+                let long = if k == 8 { 1.25 } else if k == 9 { 0.80 } else { 0.44 + 0.10 * (k as f32 * 2.1).sin() };
+                self.horn(foot, foot.add(v3(q * 0.10, -long * 0.5, 0.06)), foot.add(v3(q * 0.02, -long, -0.16)), 0.13 + 0.05 * long, 6, 8, look(0.0, 0.0, 0.0, 0.3), look(0.0, 0.0, 0.0, 0.8));
+                if k % 2 == 0 {
+                    let t = 0.42 + 0.052 * k as f32;
+                    let c = |f: &dyn Fn(V3) -> f32| curve(&[f(p[0]), f(p[1]), f(p[2]), f(p[3]), f(p[4])], t);
+                    let a = v3(c(&|m: V3| m.x), c(&|m: V3| m.y) + 0.25, c(&|m: V3| m.z));
+                    self.horn(a, a.add(v3(0.0, 0.25, 0.05)), a.add(v3(-q * 0.03, 0.52, -0.05)), 0.12, 5, 8, look(0.0, 0.0, 0.0, 0.3), look(0.0, 0.0, 0.0, 0.8));
+                }
+            }
+            // Horns that bend back over the neck, and smaller ones on the cheeks.
+            self.horn(v3(q * 1.05, 3.3, -1.0), v3(q * 3.3, 5.9, -1.6), v3(q * 3.9, 5.2, -6.4), 0.62, 26, 16, look(0.0, 0.0, 0.0, 0.2), look(0.0, 0.0, 0.0, 0.9));
+            self.horn(v3(q * 1.75, 2.2, -1.5), v3(q * 3.2, 2.6, -2.2), v3(q * 3.5, 2.0, -4.2), 0.36, 16, 12, look(0.0, 0.0, 0.0, 0.2), look(0.0, 0.0, 0.0, 0.9));
+        }
+        for k in 0..4 {
+            let u = 0.62 + 0.09 * k as f32;
+            let a = v3(0.0, curve(&y, u) + curve(&h, u) * 0.9, -2.6 + 8.6 * u);
+            self.horn(a, a.add(v3(0.0, 0.35, -0.05)), a.add(v3(0.0, 0.62 - 0.09 * k as f32, -0.35)), 0.24 - 0.03 * k as f32, 6, 9, SHELL, look(0.0, 0.0, 0.0, 0.6));
+        }
+        self.end()
+    }
+
+    // ------------------------------------------------------------ the hero
+
+    /// The hero: a hooded figure in a cloak and gold armour, with a staff. The halo turns behind the head.
+    /// Here `shade` is the material: see the constants.
+    pub fn hero(&mut self) -> Range {
+        self.begin();
+        let of = |shade: f32| look(0.0, 0.0, 0.0, shade);
+        let light = |glow: f32| look(0.0, 0.0, glow, GOLD);
+
+        // The robe, with deep folds at its foot.
+        self.surface(34, 96, true, &|u: f32, v: f32| {
+            let a = v * TAU;
+            let open = (1.0 - u) * (1.0 - u);
+            let r = 0.150 + 0.27 * open + 0.02 * (u * PI).sin();
+            let fold = 1.0 + (0.13 * open + 0.015) * (a * 11.0 + u * 2.5).sin() + 0.05 * open * (a * 5.0 + 1.0).sin();
+            v3(a.cos() * r * fold, 0.12 + u * 0.98 + 0.03 * open * (a * 5.0).sin(), a.sin() * r * fold * 0.86 - 0.10 * open)
+        }, &|u: f32, _v: f32| look(20.0, u * 0.70, 0.0, CLOTH));
+        // A long panel in front, and one behind, with writing on them.
+        for q in [-1.0f32, 1.0] {
+            self.surface(22, 8, false, &|u: f32, v: f32| {
+                let open = (1.0 - u) * (1.0 - u);
+                let r = 0.150 + 0.27 * open + 0.02 * (u * PI).sin();
+                let point = (1.0 - (v * 2.0 - 1.0).abs()) * 0.10 * open;
+                let x = (v - 0.5) * mix(0.25, 0.15, u);
+                v3(x, 0.15 + u * 0.95 - point, q * (r * 0.86 * (1.0 + 0.16 * open) + 0.022 - x * x * 2.2) - 0.10 * open)
+            }, &|u: f32, v: f32| look(20.0, u * 0.70, if v < 0.01 || v > 0.99 || u < 0.01 { 0.25 } else { 0.0 }, PANEL));
+        }
+
+        // The cloak: open in front, and torn at its foot. It has an inner side, so that it looks thick.
+        for inner in [0.0f32, 1.0] {
+            self.surface(36, 110, false, &|u: f32, v: f32| {
+                let a = mix(-0.42, PI + 0.42, v) + PI;
+                let down = 1.0 - u;
+                let tears = 0.050 * (v * 23.0).sin().abs() + 0.055 * (v * 9.0 + 0.7).sin().abs() + 0.03 * (v * 51.0).sin();
+                let y = mix(0.10 + tears + 0.10 * (v * 2.0 - 1.0) * (v * 2.0 - 1.0), 1.41, u);
+                let r = curve(&[0.62, 0.50, 0.41, 0.350, 0.315, 0.27, 0.15], u) - inner * 0.012;
+                let fold = 1.0 + 0.085 * down.powf(0.7) * (v * 44.0 + 1.6 * (u * 4.0).sin()).sin() + 0.05 * down * (v * 17.0).sin();
+                let deep = curve(&[0.74, 0.74, 0.74, 0.70, 0.66, 0.66, 0.90], u);
+                v3(a.cos() * r * fold, y, a.sin() * r * fold * deep - 0.02 - 0.10 * down * down)
+            }, &|u: f32, v: f32| look(20.0, u, if v < 0.005 || v > 0.995 { 0.35 } else { 0.0 }, if inner > 0.5 { LINING } else { CLOAK }));
+        }
+
+        // The breastplate, with a ridge down its middle, over a coat of scales.
+        self.surface(18, 40, true, &|u: f32, v: f32| {
+            let a = v * TAU;
+            let front = a.sin().max(0.0).powf(10.0);
+            let r = curve(&[0.158, 0.165, 0.195, 0.222, 0.215, 0.15, 0.09], u) * (1.0 + 0.06 * front * (u * PI).sin());
+            v3(a.cos() * r * 1.10, 1.00 + 0.45 * u, a.sin() * r * 0.80)
+        }, &|_u: f32, _v: f32| of(STEEL));
+        for (y, r) in [(1.065f32, 0.178f32), (1.015, 0.170)] {
+            self.ring(v3(0.0, y, 0.0), v3(r * 1.10, 0.0, r * 0.83), 0.018, 40, of(GOLD));
+        }
+        // Lines of gold that meet in a jewel.
+        for q in [-1.0f32, 1.0] {
+            self.sweep(&[v3(q * 0.185, 1.385, 0.105), v3(q * 0.13, 1.33, 0.165), v3(q * 0.06, 1.285, 0.195), v3(0.0, 1.27, 0.206)], &[0.010, 0.013, 0.013, 0.012], v3(0.0, 1.0, 0.0), 1.0, 0.0, 8, of(GOLD), of(GOLD));
+            self.sweep(&[v3(q * 0.155, 1.12, 0.090), v3(q * 0.08, 1.17, 0.160), v3(0.0, 1.235, 0.204)], &[0.007, 0.010, 0.012], v3(0.0, 1.0, 0.0), 1.0, 0.0, 8, of(GOLD), of(GOLD));
+        }
+        self.egg(v3(0.0, 1.265, 0.200), v3(0.034, 0.042, 0.026), 10, 14, light(3.6));
+        self.egg(v3(0.0, 1.04, 0.148), v3(0.045, 0.045, 0.022), 10, 14, of(GOLD));
+        self.egg(v3(0.0, 1.04, 0.163), v3(0.020, 0.020, 0.016), 8, 10, light(3.0));
+        // Plates that hang from the belt.
+        for q in [-1.0f32, 1.0] {
+            for k in 0..3 {
+                let a = 0.55 + 0.52 * k as f32;
+                let d = v3(q * a.sin(), 0.0, a.cos());
+                let t = v3(q * a.cos(), 0.0, -a.sin());
+                let long = 0.24 - 0.03 * k as f32;
+                self.surface(9, 8, false, &|u: f32, v: f32| {
+                    let x = v * 2.0 - 1.0;
+                    let w = 0.072 * (0.80 + 0.35 * u) * if u > 0.72 { (1.0 - (u - 0.72) / 0.28 * 0.80).max(0.0) } else { 1.0 };
+                    d.mul(0.188 + 0.055 * u + 0.018 * (1.0 - x * x)).add(t.mul(x * w)).add(v3(0.0, 1.00 - long * u, 0.0))
+                }, &|u: f32, v: f32| of(if v < 0.01 || v > 0.99 || u > 0.9 { GOLD } else { STEEL }));
+            }
+        }
+
+        // A short cape over the shoulders, with a pointed edge.
+        self.surface(14, 88, true, &|u: f32, v: f32| {
+            let a = v * TAU;
+            let r = curve(&[0.10, 0.135, 0.20, 0.265, 0.29], u);
+            let tip = 0.030 * (v * 11.0 * PI).sin().abs() * u * u;
+            v3(a.cos() * r * 1.10, curve(&[1.52, 1.475, 1.435, 1.37, 1.295], u) - tip + 0.012 * u * (a * 9.0).sin(), a.sin() * r * 0.82)
+        }, &|u: f32, _v: f32| of(if u > 0.90 { GOLD } else { CLOTH }));
+        // Shoulder plates in layers, each with a spike.
+        for side in [-1.0f32, 1.0] {
+            let first = self.next() as usize;
+            for k in 0..4 {
+                let q = k as f32;
+                let (r, y) = (0.150 - 0.012 * q, 0.035 - 0.062 * q);
+                self.surface(9, 26, true, &|u: f32, v: f32| {
+                    let a = v * TAU;
+                    let edge = u > 0.99;
+                    let s = if edge { 0.94 } else { u };
+                    let bend = (s * PI * 0.5).sin();
+                    let lip = if u > 0.8 && !edge { 0.010 } else { 0.0 };
+                    v3(a.cos() * (r * bend + lip) * 0.92 + 0.016 * q, y + 0.080 * (s * PI * 0.5).cos() - 0.02 * s * s, a.sin() * (r * bend + lip) * 1.12)
+                }, &|u: f32, _v: f32| of(if u > 0.80 { GOLD } else { STEEL }));
+            }
+            self.horn(v3(0.02, 0.09, 0.0), v3(0.05, 0.19, -0.01), v3(0.14, 0.25, -0.05), 0.026, 9, 10, of(GOLD), of(GOLD));
+            self.horn(v3(0.06, 0.07, 0.07), v3(0.10, 0.13, 0.08), v3(0.17, 0.16, 0.07), 0.018, 6, 8, of(GOLD), of(GOLD));
+            self.horn(v3(0.06, 0.07, -0.07), v3(0.10, 0.13, -0.09), v3(0.17, 0.16, -0.13), 0.018, 6, 8, of(GOLD), of(GOLD));
+            self.place(first, -0.42, v3(0.265, 1.395, -0.01), side);
+        }
+
+        // The hood: a rolled edge, a dark inside, and a point that hangs back.
+        self.surface(38, 64, true, &|u: f32, v: f32| {
+            let a = v * TAU;
+            let z = curve(&[0.095, 0.150, 0.135, 0.050, -0.055, -0.150, -0.225, -0.280, -0.310, -0.320], u);
+            let rx = curve(&[0.100, 0.118, 0.148, 0.170, 0.165, 0.128, 0.088, 0.056, 0.030, 0.0], u);
+            let ry = curve(&[0.130, 0.150, 0.186, 0.210, 0.200, 0.160, 0.112, 0.072, 0.036, 0.0], u);
+            let y = curve(&[1.595, 1.600, 1.610, 1.625, 1.635, 1.630, 1.590, 1.510, 1.420, 1.340], u);
+            // The edge comes to a point above the face, and hangs forward there.
+            let top = a.sin().max(0.0).powf(3.0);
+            let near = (1.0 - u * 2.6).max(0.0);
+            // Folds run back from the face to the point, and a seam goes over the top.
+            let seam = (1.0 - (a - PI * 0.5).abs() * 9.0).max(0.0);
+            let fold = 1.0 + (0.030 * (a * 9.0 + u * 5.0).sin() + 0.022 * (a * 4.0 - u * 11.0).sin() + 0.05 * seam) * (1.0 - near);
+            v3(a.cos() * rx * fold, y + a.sin() * ry * fold + 0.030 * top * near, z + (0.055 * top - 0.030 * (1.0 - a.sin()) * 0.5) * near)
+        }, &|u: f32, _v: f32| of(if u < 0.05 { LINING } else if u < 0.13 { GOLD } else { CLOTH }));
+        self.egg(v3(0.0, 1.595, 0.030), v3(0.118, 0.150, 0.075), 14, 20, of(VOID));
+        // A mask in the dark, of which only the brow, the nose and the chin catch the light.
+        self.surface(16, 20, false, &|u: f32, v: f32| {
+            let x = v * 2.0 - 1.0;
+            let y = 1.0 - 2.0 * u;
+            let w = 0.080 * (1.0 - 0.45 * u * u);
+            let nose = (1.0 - x.abs() * 4.5).max(0.0) * (1.0 - ((u - 0.52) / 0.32).abs()).max(0.0);
+            let eye = (1.0 - ((x.abs() - 0.45) / 0.34).powi(2) - ((u - 0.40) / 0.13).powi(2)).max(0.0).sqrt();
+            v3(x * w, 1.592 + y * 0.115, 0.118 - 0.052 * x * x - 0.022 * y * y + 0.030 * nose - 0.024 * eye)
+        }, &|_u: f32, _v: f32| of(MASK));
+        for side in [-1.0f32, 1.0] {
+            // Eyes that slant.
+            self.sweep(&[v3(side * 0.013, 1.604, 0.115), v3(side * 0.030, 1.610, 0.121), v3(side * 0.050, 1.620, 0.112), v3(side * 0.066, 1.632, 0.094)], &[0.002, 0.0095, 0.0085, 0.001], v3(0.0, 1.0, 0.0), 1.0, 0.0, 8, light(5.5), light(5.5));
+        }
+
+        // Arms. The right hand holds the staff, and the left hand holds light.
+        for side in [-1.0f32, 1.0] {
+            let right = side > 0.0;
+            let (elbow, hand) = if right { (v3(0.40, 1.12, 0.02), v3(0.455, 1.10, 0.265)) } else { (v3(-0.41, 1.10, 0.0), v3(-0.475, 1.05, 0.255)) };
+            let shoulder = v3(side * 0.255, 1.36, 0.0);
+            let up = v3(0.0, 1.0, 0.0);
+            let d = hand.sub(elbow).norm();
+            self.sweep(&[shoulder, shoulder.lerp(elbow, 0.35), shoulder.lerp(elbow, 0.75), elbow, elbow.lerp(hand, 0.25)], &[0.072, 0.074, 0.066, 0.064, 0.055], v3(0.0, 0.0, 1.0), 1.0, 0.0, 16, of(CLOTH), of(CLOTH));
+            // A wide sleeve that hangs, with its dark inside.
+            for inner in [0.0f32, 1.0] {
+                self.surface(14, 30, true, &|u: f32, v: f32| {
+                    let a = v * TAU;
+                    let r = mix(0.066, 0.100, u * u) - inner * 0.006;
+                    let hang = (-a.sin()).max(0.0) * 0.17 * u * u;
+                    let fold = 1.0 + 0.07 * u * (a * 7.0).sin();
+                    let x = up.cross(d).norm();
+                    elbow.add(d.mul(u * 0.165 - 0.02)).add(x.mul(a.cos() * r * fold)).add(v3(0.0, a.sin() * r * fold - hang, 0.0))
+                }, &|u: f32, _v: f32| of(if inner > 0.5 { LINING } else if u > 0.92 { GOLD } else { CLOTH }));
+            }
+            // The gauntlet.
+            let wrist = hand.sub(d.mul(0.045));
+            self.sweep(&[elbow.lerp(hand, 0.40), elbow.lerp(hand, 0.55), elbow.lerp(hand, 0.72), wrist], &[0.040, 0.046, 0.038, 0.030], up, 1.0, 0.0, 14, of(STEEL), of(STEEL));
+            self.sweep(&[wrist.sub(d.mul(0.012)), wrist.sub(d.mul(0.006)), wrist.add(d.mul(0.006)), wrist.add(d.mul(0.012))], &[0.028, 0.037, 0.037, 0.028], up, 1.0, 0.0, 14, of(GOLD), of(GOLD));
+            if right {
+                self.egg(hand.add(v3(-0.024, 0.0, 0.0)), v3(0.024, 0.042, 0.040), 9, 12, of(STEEL));
+                for k in 0..4 {
+                    let y = hand.y + 0.030 - 0.021 * k as f32;
+                    let c = v3(hand.x + 0.004, y, hand.z + 0.010);
+                    let mut path: Vec<V3> = Vec::new();
+                    for j in 0..7 { let a = PI * 1.05 - 0.60 * j as f32; path.push(c.add(v3(a.cos() * 0.031, 0.0, a.sin() * 0.031))); }
+                    self.sweep(&path, &[0.009, 0.0125, 0.0105, 0.012, 0.010, 0.0105, 0.005], up, 1.0, 0.0, 8, of(STEEL), of(STEEL));
+                }
+            } else {
+                self.egg(hand.add(v3(0.0, 0.0, 0.012)), v3(0.036, 0.016, 0.042), 9, 12, of(STEEL));
+                for k in 0..5 {
+                    let x = (k as f32 - 2.0) * 0.019;
+                    let a = if k == 4 { hand.add(v3(0.030, 0.004, 0.0)) } else { hand.add(v3(x, 0.0, 0.045)) };
+                    let out = if k == 4 { v3(0.55, 0.45, 0.55).norm() } else { v3(x * 6.0, 0.10, 1.0).norm() };
+                    let long = if k == 4 { 0.050 } else { 0.068 - (k as f32 - 1.6).abs() * 0.007 };
+                    self.sweep(&[a, a.add(out.mul(long * 0.45)), a.add(out.mul(long * 0.55)), a.add(out.mul(long)).add(v3(0.0, long * 0.45, 0.0))], &[0.0095, 0.0110, 0.0095, 0.004], up, 1.0, 0.0, 8, of(STEEL), of(STEEL));
+                }
+                self.egg(hand.add(v3(0.0, 0.105, 0.045)), v3(0.040, 0.040, 0.040), 12, 16, light(5.0));
+                self.ring(hand.add(v3(0.0, 0.105, 0.045)), v3(0.066, 0.020, 0.062), 0.0028, 36, light(3.0));
+            }
+        }
+
+        // The staff.
+        let (x, z) = (0.462, 0.278);
+        let p = |y: f32| v3(x, y, z);
+        self.sweep(&[p(0.16), p(0.24), p(0.60), p(1.10), p(1.60), p(1.86)], &[0.002, 0.018, 0.0155, 0.0165, 0.0155, 0.018], v3(0.0, 0.0, 1.0), 1.0, 0.0, 12, of(WOOD), of(WOOD));
+        for y in [0.30f32, 0.335, 0.92, 1.28, 1.72, 1.76, 1.83] {
+            self.sweep(&[p(y - 0.012), p(y - 0.006), p(y + 0.006), p(y + 0.012)], &[0.015, 0.0265, 0.0265, 0.015], v3(0.0, 0.0, 1.0), 1.0, 0.0, 14, of(GOLD), of(GOLD));
+        }
+        for q in [-1.0f32, 1.0] {
+            // A broken ring around the crystal, with thorns outside.
+            let mut path: Vec<V3> = Vec::new();
+            let mut radii: Vec<f32> = Vec::new();
+            for k in 0..19 {
+                let t = k as f32 / 18.0;
+                let a = -PI * 0.5 + t * 2.55;
+                path.push(v3(x + q * a.cos() * 0.115, 1.985 + a.sin() * 0.130, z));
+                radii.push(0.0175 * (1.0 - t).powf(0.6) + 0.002);
+            }
+            self.sweep(&path, &radii, v3(0.0, 0.0, 1.0), 1.0, 0.25, 10, of(GOLD), of(GOLD));
+            for a in [-0.55f32, 0.15] {
+                let c = v3(x + q * a.cos() * 0.118, 1.985 + a.sin() * 0.133, z);
+                let o = v3(q * a.cos(), a.sin(), 0.0);
+                self.horn(c, c.add(o.mul(0.035)), c.add(o.mul(0.050)).add(v3(0.0, 0.050, 0.0)), 0.012, 6, 8, of(GOLD), of(GOLD));
+            }
+        }
+        self.crystal(v3(x, 1.885, z), v3(x, 2.105, z), 0.040, light(4.5));
+
+        // The halo: two rings, long and short rays, and beads between them.
+        let c = v3(0.0, 1.66, -0.33);
+        let fire = |glow: f32| look(21.0, 0.0, glow, GOLD);
+        for (r, thick, glow) in [(0.40f32, 0.0125f32, 3.0f32), (0.345, 0.0050, 1.6)] {
+            let mut path: Vec<V3> = Vec::new();
+            for k in 0..73 { let a = k as f32 / 72.0 * TAU; path.push(c.add(v3(a.cos() * r, a.sin() * r, 0.0))); }
+            self.sweep(&path, &vec![thick; 73], v3(0.0, 0.0, 1.0), 1.0, 0.0, 8, fire(glow), fire(glow));
+        }
+        for k in 0..24 {
+            let a = k as f32 / 24.0 * TAU;
+            let d = v3(a.cos(), a.sin(), 0.0);
+            if k % 2 == 1 {
+                self.egg(c.add(d.mul(0.372)), v3(0.0095, 0.0095, 0.0095), 6, 8, fire(3.0));
+                self.sweep(&[c.add(d.mul(0.412)), c.add(d.mul(0.435)), c.add(d.mul(0.475))], &[0.003, 0.008, 0.001], v3(0.0, 0.0, 1.0), 1.0, 0.0, 6, fire(2.6), fire(2.6));
+            } else {
+                let far = if k % 6 == 0 { 0.68 } else { 0.56 };
+                self.sweep(&[c.add(d.mul(0.355)), c.add(d.mul(0.40)), c.add(d.mul(0.445)), c.add(d.mul(far))], &[0.002, 0.018, 0.013, 0.0008], v3(0.0, 0.0, 1.0), 1.0, 0.0, 6, fire(3.0), fire(2.4));
+            }
+        }
+        self.end()
+    }
+
+    /// A sword of light that flies around the hero. It points along Z, and its middle is at 0.
+    pub fn sword(&mut self) -> Range {
+        self.begin();
+        let of = |shade: f32| look(0.0, 0.0, 0.0, shade);
+        let light = |glow: f32| look(0.0, 0.0, glow, STEEL);
+        // The blade: a flat diamond with bright edges and a groove of light along its middle.
+        self.surface(28, 24, true, &|u: f32, v: f32| {
+            let a = v * TAU;
+            let wide = 0.105 * curve(&[0.80, 0.72, 0.78, 0.92, 1.0, 0.86, 0.0], u);
+            let across = a.cos();
+            // The groove goes into the blade on both sides.
+            let groove = (1.0 - across.abs() * 5.0).max(0.0) * 0.45 * (1.0 - u * 1.25).max(0.0).min(0.6) / 0.6;
+            let thick = 0.026 * (1.0 - across.abs()) * (1.0 - u * 0.6) * (1.0 - groove);
+            v3(across * wide, a.sin().signum() * thick, -0.32 + 1.12 * u)
+        }, &|u: f32, v: f32| {
+            let across = (v * TAU).cos().abs();
+            light(if across > 0.93 { 2.2 } else if across < 0.17 && u < 0.8 { 1.8 } else { 0.0 })
+        });
+        // The guard, with a crystal in its middle.
+        for q in [-1.0f32, 1.0] {
+            self.horn(v3(q * 0.02, 0.0, -0.34), v3(q * 0.16, 0.0, -0.36), v3(q * 0.24, 0.0, -0.18), 0.034, 9, 10, of(GOLD), of(GOLD));
+            self.horn(v3(q * 0.02, 0.0, -0.36), v3(q * 0.10, 0.0, -0.40), v3(q * 0.13, 0.0, -0.50), 0.022, 7, 8, of(GOLD), of(GOLD));
+        }
+        self.egg(v3(0.0, 0.0, -0.345), v3(0.050, 0.044, 0.055), 10, 12, of(GOLD));
+        self.egg(v3(0.0, 0.0, -0.345), v3(0.026, 0.056, 0.032), 8, 10, light(3.0));
+        // The grip.
+        let p = |z: f32| v3(0.0, 0.0, z);
+        let mut path: Vec<V3> = Vec::new();
+        let mut radii: Vec<f32> = Vec::new();
+        for k in 0..15 { path.push(p(-0.38 - 0.016 * k as f32)); radii.push(if k % 2 == 0 { 0.021 } else { 0.026 }); }
+        self.sweep(&path, &radii, v3(0.0, 1.0, 0.0), 1.0, 0.0, 10, of(LINING), of(LINING));
+        self.egg(p(-0.635), v3(0.034, 0.034, 0.030), 8, 10, of(GOLD));
+        self.end()
+    }
+
+    /// A ring in the plane of X and Z, that `r.y` tilts.
+    fn ring(&mut self, at: V3, r: V3, thick: f32, steps: usize, l: Look) {
+        let mut path: Vec<V3> = Vec::new();
+        for k in 0..steps + 1 {
+            let a = k as f32 / steps as f32 * TAU;
+            path.push(at.add(v3(a.cos() * r.x, a.sin() * r.y, a.sin() * r.z)));
+        }
+        self.sweep(&path, &vec![thick; steps + 1], v3(0.0, 1.0, 0.0), 1.0, 0.0, 8, l, l);
+    }
+}
+
+// The materials of the hero. The shader compares with the same numbers.
+const VOID: f32 = -1.0;
+const CLOTH: f32 = 0.0;
+const CLOAK: f32 = 1.0;
+const LINING: f32 = 2.0;
+const PANEL: f32 = 3.0;
+const STEEL: f32 = 4.0;
+const GOLD: f32 = 5.0;
+const WOOD: f32 = 6.0;
+const MASK: f32 = 7.0;
+
+/// How high the body is, before scaling.
+pub const HIP: f32 = 0.52;
+
+/// Where a pair of legs starts. The shaders turn the legs around this point.
+pub fn hip_z(kind: usize, pair: usize) -> f32 {
+    if pair == 0 { 0.30 } else { -0.46 - if kind == 1 { 0.05 } else { 0.0 } }
+}
+
+/// A texture of noise that repeats: two kinds of clouds, cracks, and grain.
+pub fn noise_texture(n: usize) -> Vec<u8> {
+    let mut lattice: Vec<f32> = Vec::new();
+    let mut rng = Rng::new(77);
+    for _ in 0..256 * 256 { lattice.push(rng.f()); }
+    let value = |x: f32, y: f32, period: usize, salt: usize| -> f32 {
+        let (xi, yi) = (x.floor(), y.floor());
+        let (fx, fy) = (x - xi, y - yi);
+        let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+        let at = |a: usize, b: usize| lattice[((b % period + salt * 31) % 256) * 256 + (a % period + salt * 57) % 256];
+        let (a, b) = (xi as usize, yi as usize);
+        mix(mix(at(a, b), at(a + 1, b), sx), mix(at(a, b + 1), at(a + 1, b + 1), sx), sy)
+    };
+    let fbm = |u: f32, v: f32, first: usize, salt: usize| -> f32 {
+        let mut s = 0.0;
+        let mut k = 0.5;
+        let mut p = first;
+        for o in 0..5 {
+            s += k * value(u * p as f32, v * p as f32, p, salt + o);
+            k *= 0.5;
+            p *= 2;
+        }
+        s / 0.96875
+    };
+    let cells = 14usize;
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    for _ in 0..cells * cells { let a = rng.f(); let b = rng.f(); points.push((a, b)); }
+    let mut out: Vec<u8> = Vec::new();
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+            let a = fbm(u, v, 4, 0);
+            let b = fbm(u, v, 8, 9);
+            // The distance to the nearest border between cells.
+            let wob = 0.6 * (fbm(u, v, 16, 21) - 0.5);
+            let (cx, cy) = (u * cells as f32 + wob, v * cells as f32 + wob);
+            let (ix, iy) = (cx.floor() as i32, cy.floor() as i32);
+            let (mut d1, mut d2) = (9.0f32, 9.0f32);
+            for oy in -1i32..2 {
+                for ox in -1i32..2 {
+                    let c = cells as i32;
+                    let k = (((iy + oy + c) % c) * c + (ix + ox + c) % c) as usize;
+                    let p = points[k];
+                    let dx = (ix + ox) as f32 + p.0 - cx;
+                    let dy = (iy + oy) as f32 + p.1 - cy;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d < d1 { d2 = d1; d1 = d; } else if d < d2 { d2 = d; }
+                }
+            }
+            out.push((a * 255.0) as u8);
+            out.push((b * 255.0) as u8);
+            out.push(((d2 - d1).min(1.0) * 255.0) as u8);
+            out.push(rng.below(256) as u8);
+        }
+    }
+    out
+}

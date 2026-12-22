@@ -1,0 +1,331 @@
+//! The trailer: shots with their own cameras, and its music. `film.sh` puts them together with the recorded play.
+//!
+//! A shot is made frame by frame, so it may take longer than it lasts. The world in it is the game's own.
+
+use crate::audio::*;
+use crate::game::*;
+use crate::gfx::*;
+use crate::horde::Sight;
+use crate::math::*;
+use crate::objc::*;
+use crate::text::*;
+use crate::world::{Meteor, ISLANDS, STAGES};
+use std::io::Write;
+
+pub const FPS: f32 = 60.0;
+/// One bar of the music, so that a cut falls on a beat.
+pub const BAR: f32 = 60.0 / 116.0 * 4.0;
+
+struct Shot {
+    name: &'static str, mode: usize, stage: usize,
+    /// How long the game runs before the first frame, in seconds.
+    warm: f32,
+    bars: f32,
+    /// How fast the time goes.
+    speed: f32,
+    /// How much room the creatures leave around the line from the camera to the hero.
+    room: f32,
+    /// How near the creatures may come to the camera.
+    near: f32,
+    /// The camera runs along with the rat that is nearest to this place, seen from the hero, when the shot begins.
+    ride: Option<(f32, f32)>,
+    /// How many creatures there are at most. 0 leaves it to the game.
+    limit: usize,
+}
+
+const WHOLE: usize = STAGES;
+const SHOT: Shot = Shot { name: "", mode: 1, stage: WHOLE, warm: 3.0, bars: 2.0, speed: 1.0, room: 0.0, near: 1.0, ride: None, limit: 0 };
+
+/// The stage `WHOLE` is the first morning, before its ground breaks.
+const SHOTS: [Shot; 17] = [
+    Shot { name: "hook", mode: 0, warm: 7.0, bars: 2.0, speed: 0.5, near: 0.2, ride: Some((0.0, 24.0)), ..SHOT },
+    Shot { name: "thousand", mode: 0, warm: 11.0, bars: 1.5, limit: 1000, ..SHOT },
+    Shot { name: "tens", stage: 0, warm: 3.0, near: 0.5, ride: Some((6.0, 62.0)), ..SHOT },
+    Shot { name: "hundreds", mode: 2, warm: 5.0, near: 1.6, ..SHOT },
+    Shot { name: "million", mode: 3, stage: 0, warm: 6.0, ..SHOT },
+    Shot { name: "millions", mode: 4, warm: 6.0, bars: 3.5, ..SHOT },
+    Shot { name: "hero", mode: 3, stage: 0, warm: 7.0, bars: 3.0, room: 2.0, near: 2.2, ..SHOT },
+    Shot { name: "meteor", mode: 3, stage: 1, warm: 6.0, bars: 1.0, speed: 0.9, near: 1.6, ..SHOT },
+    Shot { name: "wave", mode: 3, stage: 2, warm: 5.0, bars: 1.5, near: 1.6, ..SHOT },
+    Shot { name: "hole", mode: 4, stage: 3, warm: 8.0, bars: 1.5, near: 1.6, ..SHOT },
+    Shot { name: "islands", mode: 2, stage: 4, warm: 7.0, bars: 1.5, near: 1.6, ..SHOT },
+    Shot { name: "climb", mode: 2, warm: 9.0, bars: 2.0, near: 1.2, ..SHOT },
+    Shot { name: "ball", mode: 2, stage: 5, warm: 7.0, bars: 1.0, near: 1.6, ..SHOT },
+    Shot { name: "titan", mode: 3, stage: 0, warm: 20.6, bars: 1.0, speed: 0.6, near: 1.6, ..SHOT },
+    Shot { name: "end", mode: 4, stage: 0, warm: 6.0, bars: 3.5, ..SHOT },
+    Shot { name: "last", mode: 0, stage: 0, warm: 7.0, bars: 1.5, speed: 0.6, near: 0.2, ride: Some((0.0, 24.0)), ..SHOT },
+    // The picture of the app.
+    Shot { name: "icon", mode: 0, stage: 0, warm: 7.0, bars: 0.1, near: 0.2, ride: Some((0.0, 24.0)), ..SHOT },
+];
+
+fn look_at(eye: V3, target: V3, roll: f32, fov: f32) -> Camera {
+    let mut eye = eye;
+    eye.y = eye.y.max(ground(eye.x, eye.z) + 0.18);
+    let fwd = target.sub(eye).norm();
+    let right = fwd.cross(v3(0.0, 1.0, 0.0)).norm();
+    let up = right.cross(fwd).add(right.mul(roll)).norm();
+    Camera { eye, fwd, right: fwd.cross(up).norm(), up, fov }
+}
+
+fn between(a: V3, b: V3, t: f32) -> V3 { v3(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t)) }
+
+/// The rat that the camera runs with: where it is, and which way it goes. Both follow softly, because a rat never runs straight.
+#[derive(Clone, Copy)]
+struct Ride { seed: f32, scale: f32, at: V3, x: f32, z: f32, on: bool }
+
+impl Ride {
+    fn step(&mut self, g: &Game, from: (f32, f32)) {
+        let mut best = f32::MAX;
+        let mut found = None;
+        for e in g.sim.enemies.iter() {
+            if e.kind > 1 || (self.on && e.seed != self.seed) { continue; }
+            let (dx, dz) = if self.on { (e.x - self.at.x, e.z - self.at.z) } else { (e.x - g.sim.hero.x - from.0, e.z - g.sim.hero.z - from.1) };
+            let d = dx * dx + dz * dz;
+            if d < best { best = d; found = Some((e.seed, e.scale, v3(e.x, e.y + e.hop, e.z), e.yaw.sin(), e.yaw.cos())); }
+        }
+        let Some((seed, scale, at, x, z)) = found else { return };
+        if !self.on { *self = Ride { seed, scale, at, x, z, on: true }; return; }
+        // It has died, and another one with the same fur is far away.
+        if best > 9.0 { return; }
+        self.at = v3(mix(self.at.x, at.x, 0.30), mix(self.at.y, at.y, 0.16), mix(self.at.z, at.z, 0.30));
+        self.x = mix(self.x, x, 0.05);
+        self.z = mix(self.z, z, 0.05);
+    }
+}
+
+/// The camera of a shot. `at` is where the hero is, `s` the seconds since the first frame, and `t` the part of the shot that is over.
+fn camera(name: &str, at: V3, ride: &Ride, curve: f32, s: f32, t: f32, shake: f32) -> Camera {
+    let ease = smooth(0.0, 1.0, t);
+    let k = shake * shake * 0.30;
+    let jolt = v3((s * 61.0).sin(), (s * 53.0 + 1.0).sin(), (s * 47.0 + 2.0).sin()).mul(k);
+    // A camera that a person holds is never quite still.
+    let hand = v3((s * 0.9).sin() + 0.5 * (s * 2.3).sin(), (s * 1.1 + 1.0).sin() + 0.4 * (s * 2.9).sin(), (s * 0.7 + 2.0).sin()).mul(0.035).add(jolt);
+    let place = |x: f32, y: f32, z: f32| at.add(v3(x, y, z)).add(hand);
+    // A place `y` above the ground there. A flight must follow the hills, but not every bump of them.
+    let over = |x: f32, y: f32, z: f32| {
+        let (x, z) = (at.x + x, at.z + z);
+        let mut high = 0.0f32;
+        for (dx, dz) in [(0.0f32, 0.0f32), (0.0, 9.0), (0.0, -9.0), (9.0, 0.0), (-9.0, 0.0)] { high += ground(x + dx, z + dz) * 0.2; }
+        bent(v3(x, high + y, z), at.x, at.z, curve).add(hand)
+    };
+    // A place beside the rat: to its right, up, and ahead of it, in lengths of its body.
+    let along = v3(ride.x, 0.0, ride.z).norm();
+    let beside = |x: f32, y: f32, z: f32| ride.at.add(v3(along.z, 0.0, -along.x).mul(x * ride.scale)).add(v3(0.0, y * ride.scale, 0.0)).add(along.mul(z * ride.scale));
+    match name {
+        // Eye to eye, while it runs at the camera.
+        "hook" => look_at(beside(mix(1.1, 0.5, ease), mix(0.38, 0.5, ease), mix(3.0, 2.1, ease)).add(hand.mul(0.3)), beside(-0.15, 0.36, 0.0), 0.03, 0.62),
+        "icon" => look_at(beside(0.42, 0.46, 2.35), beside(0.02, 0.50, 0.55), 0.0, 0.50),
+        "last" => look_at(beside(0.12, 0.46, mix(4.2, 0.98, t * t)), beside(0.0, 0.5, 0.0), 0.0, 0.70),
+        "thousand" => look_at(over(-6.0, mix(1.6, 3.4, ease), mix(30.0, 20.0, ease)), over(5.0, 1.4, 58.0), 0.03, 0.80),
+        "tens" => look_at(beside(mix(0.9, -0.7, ease), mix(1.15, 1.5, ease), -2.9).add(hand.mul(1.5)), beside(0.0, 0.75, 5.0), mix(0.07, -0.05, ease), 1.12),
+        // Low over the backs, faster than any of them.
+        "hundreds" => { let z = mix(-50.0, 60.0, t); look_at(over(mix(42.0, 24.0, ease), mix(2.8, 4.4, ease), z), over(mix(30.0, 22.0, ease), 1.6, z + 30.0), mix(-0.20, 0.14, ease), 1.10) }
+        // Out of the middle of them, up to where one sees them all.
+        "million" => { let up = smooth(0.04, 1.0, t); let up = up * up; look_at(over(mix(16.0, 0.0, up), mix(1.2, 62.0, up), mix(-14.0, -74.0, up)), over(0.0, mix(2.0, 4.0, up), mix(40.0, 130.0, up)), 0.0, mix(0.95, 1.05, up)) }
+        "millions" => { let z = mix(-420.0, 60.0, t); look_at(over(mix(-70.0, 40.0, ease), mix(26.0, 96.0, smooth(0.10, 0.95, t)), z), over(mix(20.0, -30.0, ease), mix(6.0, -16.0, ease), z + 210.0), mix(0.14, -0.08, ease), 1.12) }
+        // Around the hero, and back when it strikes.
+        "hero" => {
+            let turn = 2.5 + 0.34 * s;
+            let back = 5.6 + 9.0 * smooth(1.45 * BAR, 2.6 * BAR, s);
+            look_at(place(turn.sin() * back, 1.0 + 0.16 * back, turn.cos() * back), at.add(v3(0.0, 1.7, 0.0)), 0.03, 0.86)
+        }
+        "meteor" => look_at(place(mix(-7.0, -4.0, ease), 1.1, 14.0), at.add(v3(mix(3.0, 0.0, ease), 7.0, 46.0)), 0.04, 1.10),
+        // The rats see it coming.
+        "wave" => look_at(over(mix(9.0, 7.0, ease), mix(2.4, 19.0, smooth(0.34, 0.80, t)), mix(42.0, 48.0, ease)), at.add(v3(0.0, mix(8.0, 4.0, ease), 4.0)), 0.03, 1.0),
+        "hole" => look_at(between(over(-30.0, 5.0, 30.0), over(6.0, 24.0, 62.0), ease), at.add(v3(0.0, mix(30.0, 44.0, ease), 128.0)), mix(0.10, -0.06, ease), 1.15),
+        "islands" => look_at(between(over(-20.0, 30.0, -44.0), over(12.0, 11.0, 0.0), ease), at.add(v3(4.0, mix(-4.0, 5.0, ease), mix(40.0, 80.0, ease))), mix(-0.06, 0.05, ease), 1.05),
+        // From below, where they climb on each other.
+        "climb" => { let turn = 0.5 + 0.22 * s; look_at(at.add(v3(turn.sin() * 16.0, mix(-5.0, -2.0, ease), turn.cos() * 16.0)).add(hand), at.add(v3(0.0, mix(-2.0, 0.4, ease), 0.0)), 0.0, 0.92) }
+        "ball" => look_at(between(place(-10.0, 3.0, -16.0), place(10.0, 34.0, -52.0), ease), at.add(v3(0.0, mix(12.0, 22.0, ease), mix(60.0, 90.0, ease))), mix(-0.16, 0.10, ease), mix(1.2, 1.42, ease)),
+        "titan" => look_at(over(mix(6.0, 5.0, ease), 0.9, mix(7.0, 6.0, ease)), at.add(v3(2.4, 3.6, 15.0)), 0.05, 1.0),
+        _ => look_at(over(0.0, mix(30.0, 44.0, ease), mix(-60.0, -84.0, ease)), at.add(v3(0.0, 9.0, 40.0)), 0.0, 0.95),
+    }
+}
+
+/// Moves `p` out of the way of the line from `a` to `b`, sideways.
+fn aside(p: V3, a: V3, b: V3, room: f32) -> V3 {
+    let (dx, dz) = (b.x - a.x, b.z - a.z);
+    let along = (((p.x - a.x) * dx + (p.z - a.z) * dz) / (dx * dx + dz * dz).max(0.01)).clamp(-0.2, 1.0);
+    let (ox, oz) = (p.x - a.x - dx * along, p.z - a.z - dz * along);
+    let d = (ox * ox + oz * oz).sqrt().max(0.01);
+    if d >= room { return p; }
+    v3(p.x + ox / d * (room - d) * 0.25, p.y, p.z + oz / d * (room - d) * 0.25)
+}
+
+/// Nothing may stand or fly right in front of the camera, or it would fill the picture. Only the rat of the shot may.
+fn make_room(g: &mut Game, eye: V3, shot: &Shot, ride: &Ride) {
+    let hero = g.sim.hero_place();
+    let clear = |p: V3, r: f32| {
+        let away = p.sub(eye);
+        let d = away.len().max(0.01);
+        if d < r { p.add(away.mul((r - d) / d)) } else { p }
+    };
+    for e in g.sim.enemies.iter_mut() {
+        if ride.on && e.seed == ride.seed { continue; }
+        let mut p = v3(e.x, e.y + e.hop + e.radius, e.z);
+        if shot.room > 0.0 && e.kind != 3 { p = aside(p, eye, hero, shot.room + e.radius); }
+        p = clear(p, shot.near + e.radius * 2.2);
+        e.x = p.x; e.z = p.z;
+    }
+    for c in g.sim.corpses.iter_mut() { c.p = clear(c.p, 3.0 + c.scale * 1.6); }
+    for c in g.sim.debris.chunks.iter_mut() { c.p = clear(c.p, 3.0 + c.half.len() * 1.6); }
+}
+
+/// The frame of the shot "hero" in which it strikes.
+const STRIKE: i32 = (1.5 * BAR * FPS) as i32;
+
+/// What happens in a shot at frame `n`, before the game goes on.
+fn direct(shot: &Shot, n: i32, g: &mut Game) {
+    let (x, z) = (g.sim.hero.x, g.sim.hero.z);
+    if shot.stage == WHOLE { g.sim.world.since = -5.0; g.sim.world.broken = 0.0; }
+    // The hero holds back, so that the ground is full of them. Where it fights, it is seen fighting.
+    g.sim.unarmed = shot.name != "hero" || n < STRIKE;
+    match shot.name {
+        // They stand close around it, until it strikes.
+        "hero" => { if n == STRIKE { g.sim.burst(); } }
+        // Nothing falls before the shot, so that they are all still there.
+        "meteor" => for (k, right, ahead, size) in [(-88, 4.0f32, 36.0f32, 4.6f32), (-58, -16.0, 54.0, 5.5), (-20, 14.0, 44.0, 4.2)] {
+            if n < -88 { g.sim.world.meteors.clear(); }
+            if n != k { continue; }
+            let v = v3(-0.35, -1.0, -0.40).norm().mul(62.0);
+            g.sim.world.meteors.push(Meteor { p: v3(x + right, 0.0, z + ahead).sub(v.mul(1.7)), v, size, turn: 0.0, seed: 0.3 });
+        },
+        // The hero sends the wave out, toward the camera.
+        "wave" => if n < -10 { g.sim.world.still(); } else if n == -10 { g.sim.world.surge(0.0); },
+        // The sky does not go on to the time of the falling rocks.
+        "ball" => { g.sim.world.since = 6.0; g.sim.world.meteors.clear(); }
+        // The ground is whole at first, and breaks from the hero outwards.
+        "islands" => if n == -110 { g.sim.world.since = 0.0; } else if n < -110 { g.sim.world.since = 0.0; g.sim.world.broken = 0.0; },
+        "climb" => { g.sim.level = g.sim.level.max(9); if n > -120 { g.sim.hero.air = 1.0; } }
+        "titan" => for e in g.sim.enemies.iter_mut() {
+            if e.kind != 3 { continue; }
+            if n < 0 { e.x = x + 2.4; e.z = z + 15.0; e.yaw = PI; }
+        },
+        _ => {}
+    }
+}
+
+fn words(name: &str, ui: &mut Ui, font: &Font, s: f32, t: f32, w: f32, h: f32) {
+    let u = h / 982.0;
+    let white = |a: f32| [0.97, 0.97, 1.0, a];
+    let dark = |a: f32| [0.0, 0.0, 0.0, a];
+    // How many there are. It comes with the cut, large, and settles.
+    let number = |ui: &mut Ui, text: &str, size: f32, y: f32| {
+        let size = size * (1.0 + 0.16 * (-s * 10.0).exp() + 0.018 * s);
+        Game::label(ui, font, text, w * 0.5, h * y, size * u, 0.5, white(smooth(0.0, 0.05, s)));
+    };
+    match name {
+        "hook" => {
+            Game::label(ui, font, "How many rats", w * 0.5, h * 0.79, 82.0 * u, 0.5, white(smooth(0.0, 0.15, s)));
+            Game::label(ui, font, "can one MacBook handle?", w * 0.5, h * 0.89, 82.0 * u, 0.5, white(smooth(0.55, 0.75, s)));
+        }
+        "thousand" => number(ui, "1,000", 190.0, 0.22),
+        "tens" => number(ui, "10,000", 200.0, 0.22),
+        "hundreds" => number(ui, "100,000", 215.0, 0.22),
+        "million" => number(ui, "1,000,000", 230.0, 0.24),
+        "millions" => number(ui, "10,000,000", 250.0, 0.25),
+        "hero" => Game::label(ui, font, "And one of you.", w * 0.5, h * 0.86, 78.0 * u, 0.5, white(smooth(0.3, 0.6, s) * smooth(1.42 * BAR, 1.30 * BAR, s))),
+        "end" => {
+            // The world goes dark, and the title comes with the second half bar.
+            let since = s - 0.5 * BAR;
+            ui.panel(0.0, 0.0, w, h, 0.0, dark(smooth(0.5 * BAR - 0.35, 0.5 * BAR, s)), 0.0, 0.0);
+            if since < 0.0 { return; }
+            let glow = 0.42 + 0.5 * (-since * 2.2).exp();
+            ui.halo(w * 0.5, h * 0.42, 1700.0 * u, 560.0 * u, [1.0, 0.26, 0.05, glow]);
+            ui.title(font, w * 0.5, h * 0.42, (268.0 + 5.0 * since + 20.0 * (-since * 9.0).exp()) * u, [1.0, 1.0, 1.0, 1.0], true);
+            Game::label(ui, font, "10 million rats. One MacBook.", w * 0.5, h * 0.66, 46.0 * u, 0.5, white(smooth(0.5 * BAR, 0.5 * BAR + 0.5, since)));
+            Game::label(ui, font, "Written in Rattle", w * 0.5, h * 0.75, 34.0 * u, 0.5, white(0.75 * smooth(1.0 * BAR, 1.0 * BAR + 0.5, since)));
+            ui.panel(0.0, 0.0, w, h, 0.0, dark(smooth(0.92, 1.0, t)), 0.0, 0.0);
+        }
+        "last" => ui.panel(0.0, 0.0, w, h, 0.0, dark(smooth(0.35, 0.0, s) + smooth(0.985, 0.99, t)), 0.0, 0.0),
+        _ => {}
+    }
+}
+
+/// The effects of a shot or of recorded play, without music.
+pub struct Track { synth: Synth, pcm: Vec<i16>, waiting: crate::sim::Sounds }
+
+impl Track {
+    pub fn new() -> Track {
+        let mut synth = Synth::new();
+        synth.tune = 0.0;
+        // The first blocks only turn the volume up.
+        let mut data = vec![0i16; BLOCK * 2];
+        for _ in 0..80 { synth.block(&Wishes { sounds: NO_SOUNDS, heat: 0.0, muffle: 0.0, mute: false }, &mut data); }
+        Track { synth, pcm: Vec::new(), waiting: NO_SOUNDS }
+    }
+    /// Goes on until `seconds` after the start.
+    pub fn go(&mut self, sounds: &crate::sim::Sounds, muffle: f32, seconds: f32) {
+        add(&mut self.waiting, sounds);
+        let mut data = vec![0i16; BLOCK * 2];
+        while (self.pcm.len() / 2) as f32 / RATE < seconds {
+            self.synth.block(&Wishes { sounds: self.waiting, heat: 0.0, muffle, mute: false }, &mut data);
+            self.waiting = NO_SOUNDS;
+            self.pcm.extend_from_slice(&data);
+        }
+    }
+    pub fn save(&self, path: &str) { write_wav(path, &self.pcm); }
+}
+
+/// Makes the shot `name`, and writes every `every`th frame as raw pixels to `path`.
+pub fn shoot(gfx: &mut Gfx, font: &Font, name: &str, path: &str, w: usize, h: usize, every: i32) {
+    let shot = match SHOTS.iter().find(|s| s.name == name) { Some(s) => s, None => { eprintln!("RATTLED: there is no shot {}", name); return; } };
+    let mut out = match std::fs::File::create(path) { Ok(f) => f, Err(_) => { eprintln!("RATTLED: can't write {}", path); return; } };
+    let t = gfx.picture(w, h);
+    gfx.scale = 1.0;
+    gfx.detail = 1.0;
+    let mut g = Game::new(9);
+    g.keep = false;
+    g.start(shot.mode);
+    g.sim.immortal = true;
+    g.sim.world.jump(if shot.stage == WHOLE { ISLANDS } else { shot.stage });
+    g.sim.world.hold = true;
+    let mut at = g.sim.hero_place();
+    let mut ride = Ride { seed: 0.0, scale: 1.0, at, x: 0.0, z: -1.0, on: false };
+    let mut track = Track::new();
+    let mut pixels: Vec<u8> = vec![0; w * h * 4];
+    let length = shot.bars * BAR;
+    let frames = (length * FPS + 0.5) as i32;
+    let first = -(shot.warm * FPS) as i32;
+    for n in first..frames {
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        let s = n.max(0) as f32 / FPS;
+        direct(shot, n, &mut g);
+        g.sim.picks = 0;
+        g.state = State::Play;
+        gfx.ready();
+        g.update(if n < 0 { 1.0 / FPS } else { shot.speed / FPS }, &Keys { fly: name == "climb" && n > -120, ..NO_KEYS }, w as f32, h as f32);
+        if shot.limit > 0 { g.sim.enemies.truncate(shot.limit); }
+        if let Some(from) = shot.ride { if n >= -40 { ride.step(&g, from); } }
+        at = at.add(g.sim.hero_place().sub(at).mul(0.12));
+        let cam = camera(name, at, &ride, g.sim.curve(), s, s / length, g.sim.shake);
+        g.sim.cam = cam.eye;
+        g.sim.cam_right = cam.right;
+        g.sim.cam_fwd = v3(0.0, 0.0, 1.0);
+        make_room(&mut g, cam.eye, shot, &ride);
+        // The crystals are for the player. Here they would hide the ground.
+        g.sim.gems.clear();
+        let ty = (cam.fov * 0.5).tan();
+        g.sim.sight = Sight {
+            eye: cam.eye, fwd: cam.fwd, right: cam.right, up: cam.up, tx: ty * w as f32 / h as f32, ty, center: (g.sim.hero.x, g.sim.hero.z), curve: g.sim.curve(),
+            reach: 4000.0, models: 110.0 + 75.0 * (g.sim.grown - 1.0),
+        };
+        if n >= 0 { track.go(&g.sounds, g.muffle(), (n + 1) as f32 / FPS); }
+        g.sounds = NO_SOUNDS;
+        if n >= -3 || n % 20 == 0 {
+            let mut ui = Ui::new();
+            if n >= 0 { words(name, &mut ui, font, s, s / length, w as f32, h as f32); }
+            if n < 0 || n % every == 0 {
+                gfx.frame(&g.sim, &cam, &ui, t, null(), g.clock, 0.0, 0.0);
+                gfx.finish();
+            }
+        }
+        if n >= 0 && n % every == 0 {
+            download(t, w, h, &mut pixels, w * 4);
+            if out.write_all(&pixels).is_err() { eprintln!("RATTLED: can't write {}", path); return; }
+        }
+        unsafe { objc_autoreleasePoolPop(pool); }
+    }
+    if every == 1 { track.save(&format!("{}.wav", path)); }
+    eprintln!("{}: {} frames, {} enemies, {} kills", name, frames, g.sim.count(), g.sim.kills);
+}

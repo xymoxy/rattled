@@ -1,0 +1,64 @@
+//! Threads that stay for the whole game and get new work in every frame.
+//!
+//! Starting threads in every frame costs time, and with this version of the library each one that ends leaves 16 KB behind.
+
+use std::sync::{Arc, Condvar, Mutex};
+
+type Work = &'static (dyn Fn(usize) + Sync);
+
+struct Order { work: Option<Work>, round: u64, busy: usize, over: bool }
+struct Desk { order: Mutex<Order>, start: Condvar, done: Condvar }
+
+pub struct Crew { desk: Arc<Desk>, count: usize }
+
+impl Crew {
+    pub fn new(count: usize) -> Crew {
+        let desk = Arc::new(Desk { order: Mutex::new(Order { work: None, round: 0, busy: 0, over: false }), start: Condvar::new(), done: Condvar::new() });
+        for member in 0..count {
+            let desk = desk.clone();
+            std::thread::spawn(move || serve(&desk, member));
+        }
+        Crew { desk, count }
+    }
+
+    /// Every thread calls `work` with its own number, while `beside` runs on this one. Returns when all are ready.
+    pub fn run(&self, work: &(dyn Fn(usize) + Sync), beside: &mut dyn FnMut()) {
+        // This function waits for all threads before it returns, so `work` lives longer than they use it. A panic in `beside` ends the program.
+        let work: Work = unsafe { std::mem::transmute(work) };
+        {
+            let mut order = self.desk.order.lock().unwrap();
+            order.work = Some(work);
+            order.round += 1;
+            order.busy = self.count;
+        }
+        self.desk.start.notify_all();
+        beside();
+        let mut order = self.desk.order.lock().unwrap();
+        while order.busy > 0 { order = self.desk.done.wait(order).unwrap(); }
+        order.work = None;
+    }
+}
+
+impl Drop for Crew {
+    fn drop(&mut self) {
+        if let Ok(mut order) = self.desk.order.lock() { order.over = true; }
+        self.desk.start.notify_all();
+    }
+}
+
+fn serve(desk: &Desk, member: usize) {
+    let mut seen = 0u64;
+    loop {
+        let work = {
+            let mut order = desk.order.lock().unwrap();
+            while order.round == seen && !order.over { order = desk.start.wait(order).unwrap(); }
+            if order.over { return; }
+            seen = order.round;
+            order.work
+        };
+        if let Some(w) = work { w(member); }
+        let mut order = desk.order.lock().unwrap();
+        order.busy -= 1;
+        if order.busy == 0 { desk.done.notify_all(); }
+    }
+}

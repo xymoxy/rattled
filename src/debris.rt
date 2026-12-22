@@ -1,0 +1,287 @@
+//! Broken stone: real rigid bodies, which tumble, hit each other, come to rest, and can be thrown again.
+
+use crate::math::*;
+use crate::mesh::SHARDS;
+use crate::water::Water;
+use crate::world::Field;
+
+pub const MAX_CHUNKS: usize = 850;
+const GRAVITY: f32 = 22.0;
+/// The side of the squares that nearby chunks are looked up in, and how many lists there are.
+const SQUARE: f32 = 3.0;
+const LISTS: usize = 4096;
+const NOBODY: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+pub struct Chunk {
+    pub p: V3, pub v: V3,
+    /// The axes of the box, and how fast it turns around them.
+    pub x: V3, pub y: V3, pub z: V3, pub spin: V3,
+    /// Half of the box's sides.
+    pub half: V3,
+    pub scale: f32, pub shape: usize, pub seed: f32,
+    /// -1 is carved stone, 0 rock, and 1 bone.
+    pub what: f32,
+    /// How much it still glows.
+    pub heat: f32,
+    mass: f32, reach: f32, pub age: f32, still: f32, floor: f32,
+    pub asleep: bool,
+    /// It lay on the ground from the beginning. It does not sink, and makes no room for others.
+    pub native: bool,
+}
+
+pub struct Debris { pub chunks: Vec<Chunk>, first: Vec<u32>, next: Vec<u32> }
+
+/// Turns a vector by the inverse inertia of a box.
+fn ease(c: &Chunk, t: V3) -> V3 {
+    let (a, b, d) = (c.half.x * c.half.x, c.half.y * c.half.y, c.half.z * c.half.z);
+    let k = 3.0 / c.mass;
+    c.x.mul(t.dot(c.x) * k / (b + d)).add(c.y.mul(t.dot(c.y) * k / (a + d))).add(c.z.mul(t.dot(c.z) * k / (a + b)))
+}
+
+fn corner(c: &Chunk, k: usize) -> V3 {
+    let side = |bit: usize| if k >> bit & 1 == 1 { 1.0f32 } else { -1.0 };
+    c.x.mul(c.half.x * side(0)).add(c.y.mul(c.half.y * side(1))).add(c.z.mul(c.half.z * side(2)))
+}
+
+/// The impulse that stops a contact point, with friction. `n` points towards the body that gets it.
+fn answer(moving: V3, n: V3, soft: f32, bounce: f32, grip: f32) -> V3 {
+    let into = moving.dot(n);
+    if into >= 0.0 { return v3(0.0, 0.0, 0.0); }
+    let push = -(1.0 + if into < -3.0 { bounce } else { 0.0 }) * into / soft;
+    let along = moving.sub(n.mul(into));
+    let slide = along.len();
+    let hold = (slide / soft).min(push * grip);
+    if slide > 1e-4 { n.mul(push).sub(along.mul(hold / slide)) } else { n.mul(push) }
+}
+
+impl Chunk {
+    /// The angles that give the same orientation in the shaders: yaw, pitch and roll.
+    pub fn angles(&self) -> (f32, f32, f32) {
+        (self.z.x.atan2(self.z.z), (-self.z.y).clamp(-1.0, 1.0).asin(), self.x.y.atan2(self.y.y))
+    }
+    fn push(&mut self, at: V3, impulse: V3) {
+        self.v = self.v.add(impulse.mul(1.0 / self.mass));
+        let turn = ease(self, at.cross(impulse));
+        self.spin = self.spin.add(turn);
+    }
+    pub fn wake(&mut self) { self.asleep = false; self.still = 0.0; }
+}
+
+impl Debris {
+    pub fn new() -> Debris { Debris { chunks: Vec::with_capacity(MAX_CHUNKS), first: vec![NOBODY; LISTS], next: Vec::with_capacity(MAX_CHUNKS) } }
+
+    pub fn add(&mut self, p: V3, v: V3, scale: f32, long: bool, what: f32, heat: f32, rng: &mut Rng) {
+        if self.chunks.len() >= MAX_CHUNKS {
+            // The oldest of a few makes room.
+            let mut old = rng.below(self.chunks.len());
+            for _ in 0..12 { let k = rng.below(self.chunks.len()); if self.chunks[k].age > self.chunks[old].age { old = k; } }
+            self.chunks.swap_remove(old);
+        }
+        let shape = if long { SHARDS.len() - 1 } else { rng.below(SHARDS.len() - 1) };
+        let s = SHARDS[shape];
+        let half = v3(s[0], s[1], s[2]).mul(0.84 * scale);
+        let x = rng.dir();
+        let y = x.cross(rng.dir()).norm();
+        let z = x.cross(y);
+        let spin = rng.dir().mul(rng.range(1.0, 7.0) / (0.5 + scale));
+        self.chunks.push(Chunk {
+            p, v, x, y, z, spin, half, scale, shape, seed: rng.f(), what, heat, mass: 8.0 * half.x * half.y * half.z, reach: half.len(),
+            age: 0.0, still: 0.0, floor: 0.0, asleep: false, native: false,
+        });
+    }
+
+    /// Lays a stone on the ground, where it stays until something throws it.
+    pub fn lay(&mut self, x: f32, z: f32, scale: f32, rng: &mut Rng) {
+        if self.chunks.len() >= MAX_CHUNKS * 2 / 3 { return; }
+        self.add(v3(x, 0.0, z), v3(0.0, 0.0, 0.0), scale, false, 0.0, 0.0, rng);
+        let floor = ground(x, z);
+        if let Some(c) = self.chunks.last_mut() {
+            // It lies on its largest side.
+            let a = rng.range(0.0, TAU);
+            c.x = v3(a.cos(), 0.0, a.sin());
+            c.y = v3(0.0, 1.0, 0.0);
+            c.z = c.x.cross(c.y);
+            c.spin = v3(0.0, 0.0, 0.0);
+            c.p.y = floor + c.half.y * 0.75;
+            c.floor = floor;
+            c.asleep = true;
+            c.native = true;
+        }
+    }
+
+    /// Takes away the stones that lie far from the hero.
+    pub fn leave(&mut self, x: f32, z: f32, far: f32) {
+        self.chunks.retain(|c| !c.native || (c.p.x - x) * (c.p.x - x) + (c.p.z - z) * (c.p.z - z) < far * far);
+    }
+
+    /// Throws what lies within `r`.
+    pub fn blast(&mut self, x: f32, y: f32, z: f32, r: f32, force: f32) {
+        for c in self.chunks.iter_mut() {
+            let d = v3(c.p.x - x, (c.p.y - y).max(0.0) + 0.35 * r, c.p.z - z);
+            let flat = (d.x * d.x + d.z * d.z).sqrt();
+            if flat > r + c.reach { continue; }
+            let k = force * (1.0 - 0.7 * flat / (r + c.reach)) / (1.0 + 0.9 * c.scale);
+            c.v = c.v.add(d.norm().mul(k));
+            c.spin = c.spin.add(v3(d.z, 0.0, -d.x).norm().mul(k * 0.35 / (0.4 + c.scale)));
+            c.wake();
+        }
+    }
+
+    #[inline(never)]
+    pub fn step(&mut self, dt: f32, field: &Field, water: &Water) {
+        if self.chunks.is_empty() || dt <= 0.0 { return; }
+        let wild = field.active() || water.on;
+        for c in self.chunks.iter_mut() {
+            if !c.native { c.age += dt; }
+            c.heat *= (-dt * 0.16).exp();
+            if c.asleep {
+                // The ground may have moved away.
+                let floor = ground(c.p.x, c.p.z);
+                let moved = floor - c.floor;
+                if moved < -9.0 * dt || moved > 1.0 || gap(c.p.x, c.p.z) { c.wake(); }
+                // It rides on a plate that moves slowly.
+                else { c.p.y += moved; c.floor = floor; }
+                // Old pieces sink into the ground.
+                if c.age > 18.0 { c.p.y -= dt * 0.25 * c.reach; c.still += dt; }
+            }
+            if wild { carry(c, dt, field, water); }
+        }
+        self.chunks.retain(|c| !(c.asleep && c.still > 9.0) && c.p.y > -75.0 && c.p.y < 160.0 && c.p.x.abs() < 1e7);
+        let steps = 2;
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            for c in self.chunks.iter_mut() { if !c.asleep { fall(c, h); } }
+            self.meet();
+        }
+        for c in self.chunks.iter_mut() {
+            if c.asleep { continue; }
+            if c.v.dot(c.v) + c.spin.dot(c.spin) * c.reach * c.reach < 0.16 { c.still += dt; } else { c.still = 0.0; }
+            if c.still > 0.6 { c.asleep = true; c.still = 0.0; c.v = v3(0.0, 0.0, 0.0); c.spin = c.v; c.floor = ground(c.p.x, c.p.z); }
+        }
+    }
+
+    /// Finds the pairs that touch, and pushes them apart.
+    #[inline(never)]
+    fn meet(&mut self) {
+        for f in self.first.iter_mut() { *f = NOBODY; }
+        self.next.clear();
+        let list = |x: i32, z: i32| ((x.wrapping_mul(73_856_093) ^ z.wrapping_mul(19_349_663)) as u32 as usize) & (LISTS - 1);
+        for (k, c) in self.chunks.iter().enumerate() {
+            let l = list((c.p.x / SQUARE).floor() as i32, (c.p.z / SQUARE).floor() as i32);
+            self.next.push(self.first[l]);
+            self.first[l] = k as u32;
+        }
+        for i in 0..self.chunks.len() {
+            if self.chunks[i].asleep { continue; }
+            let (cx, cz) = ((self.chunks[i].p.x / SQUARE).floor() as i32, (self.chunks[i].p.z / SQUARE).floor() as i32);
+            for z in cz - 1..cz + 2 {
+                for x in cx - 1..cx + 2 {
+                    let mut j = self.first[list(x, z)];
+                    while j != NOBODY {
+                        let k = j as usize;
+                        j = self.next[k];
+                        // A pair that both move is only handled once.
+                        if k == i || (k < i && !self.chunks[k].asleep) { continue; }
+                        let d = self.chunks[k].p.sub(self.chunks[i].p);
+                        let r = self.chunks[k].reach + self.chunks[i].reach;
+                        if d.dot(d) < r * r { self.touch(i, k); self.touch(k, i); }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stops the corners of `a` that are inside `b`.
+    fn touch(&mut self, a: usize, b: usize) {
+        let (mut one, mut two) = (self.chunks[a], self.chunks[b]);
+        let mut any = false;
+        for k in 0..8 {
+            let r1 = corner(&one, k);
+            let r2 = one.p.add(r1).sub(two.p);
+            let (x, y, z) = (r2.dot(two.x), r2.dot(two.y), r2.dot(two.z));
+            let (dx, dy, dz) = (two.half.x - x.abs(), two.half.y - y.abs(), two.half.z - z.abs());
+            if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 { continue; }
+            any = true;
+            // It leaves through the nearest side.
+            let (n, deep) = if dx < dy && dx < dz { (two.x.mul(x.signum()), dx) } else if dy < dz { (two.y.mul(y.signum()), dy) } else { (two.z.mul(z.signum()), dz) };
+            let moving = one.v.add(one.spin.cross(r1)).sub(two.v).sub(two.spin.cross(r2));
+            let soft = 1.0 / one.mass + 1.0 / two.mass + ease(&one, r1.cross(n)).cross(r1).dot(n) + ease(&two, r2.cross(n)).cross(r2).dot(n);
+            let j = answer(moving, n, soft, 0.15, 0.55);
+            one.push(r1, j);
+            two.push(r2, j.mul(-1.0));
+            let share = two.mass / (one.mass + two.mass);
+            one.p = one.p.add(n.mul(deep * 0.22 * share));
+            two.p = two.p.sub(n.mul(deep * 0.22 * (1.0 - share)));
+        }
+        if any {
+            // Gentle rest does not wake the one below.
+            if two.asleep { if two.v.dot(two.v) > 0.25 { two.wake(); } else { two.v = v3(0.0, 0.0, 0.0); two.spin = two.v; two.p = self.chunks[b].p; } }
+            self.chunks[a] = one;
+            self.chunks[b] = two;
+        }
+    }
+}
+
+/// Moves one chunk, and answers the ground at its corners.
+fn fall(c: &mut Chunk, h: f32) {
+    c.v.y -= GRAVITY * h;
+    c.p = c.p.add(c.v.mul(h));
+    let w = c.spin.mul(h);
+    c.x = c.x.add(w.cross(c.x)).norm();
+    c.y = c.y.add(w.cross(c.y));
+    c.z = c.x.cross(c.y).norm();
+    c.y = c.z.cross(c.x);
+    let floor = ground(c.p.x, c.p.z);
+    if c.p.y - c.reach > floor + 0.6 || gap(c.p.x, c.p.z) { return; }
+    let e = 0.5;
+    let (sx, sz) = ((plain(c.p.x + e, c.p.z) - plain(c.p.x - e, c.p.z)) / (2.0 * e), (plain(c.p.x, c.p.z + e) - plain(c.p.x, c.p.z - e)) / (2.0 * e));
+    let n = v3(-sx, 1.0, -sz).norm();
+    // Far below the ground there is only the side of a plate.
+    if c.p.y < floor - 3.0 { return; }
+    let mut deepest = 0.0f32;
+    for k in 0..8 {
+        let r = corner(c, k);
+        let deep = (floor + sx * r.x + sz * r.z - c.p.y - r.y) * n.y;
+        if deep <= 0.0 { continue; }
+        deepest = deepest.max(deep);
+        let soft = 1.0 / c.mass + ease(c, r.cross(n)).cross(r).dot(n);
+        let j = answer(c.v.add(c.spin.cross(r)), n, soft, 0.28, 0.75);
+        c.push(r, j);
+    }
+    if deepest > 0.0 {
+        c.p = c.p.add(n.mul((deepest - 0.01).max(0.0) * 0.35));
+        c.spin = c.spin.mul(1.0 / (1.0 + 1.3 * h));
+    }
+}
+
+/// Water and the hole in the sky take the chunk along.
+fn carry(c: &mut Chunk, dt: f32, field: &Field, water: &Water) {
+    if water.on {
+        let (top, deep, vx, vz) = water.at(c.p.x, c.p.z);
+        let under = ((top - c.p.y + c.reach) / (2.0 * c.reach)).clamp(0.0, 1.0);
+        if deep > 0.15 && under > 0.0 && (vx * vx + vz * vz > 2.0 || !c.asleep) {
+            if c.asleep { c.wake(); }
+            c.heat *= (-dt * 1.6 * under).exp();
+            let k = 1.0 - (-dt * under * 1.9 / (0.35 + c.scale)).exp();
+            let more = v3(vx - c.v.x, 0.0, vz - c.v.z).mul(k);
+            c.v = c.v.add(more);
+            // Stone weighs less in water, and the current rolls it.
+            c.v.y += GRAVITY * 0.45 * under * dt;
+            c.spin = c.spin.add(v3(more.z, 0.0, -more.x).mul(0.7 / c.reach));
+        }
+    }
+    let g = field.hole;
+    if g.2 > 0.05 {
+        let gust = field.gust(c.p.x, c.p.z);
+        let (dx, dz) = (g.0 - c.p.x, g.1 - c.p.z);
+        let near = (dx * dx + dz * dz).sqrt();
+        if near > 150.0 { return; }
+        c.wake();
+        let k = 1.0 - (-dt * gust.grip * 0.55 / (0.6 + c.scale)).exp();
+        let up = (crate::world::HOLE_HEIGHT * smooth(135.0, 12.0, near) - c.p.y).clamp(-6.0, 16.0) * g.2;
+        c.v = c.v.add(v3(gust.x - c.v.x, up - c.v.y, gust.z - c.v.z).mul(k)).add(v3(0.0, GRAVITY * dt * smooth(150.0, 90.0, near) * g.2, 0.0));
+        // What reaches the hole is gone.
+        if near < 9.0 && c.p.y > crate::world::HOLE_HEIGHT * 0.75 { c.p.y = 500.0; }
+    }
+}

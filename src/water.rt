@@ -1,0 +1,303 @@
+//! Moving water around the hero, by the shallow-water equations: it runs downhill, piles up, breaks, and flows around rocks.
+
+use crate::math::*;
+use crate::world::Field;
+
+pub const SIDE_CELLS: usize = 176;
+pub const WATER_CELL: f32 = 1.5;
+const N: usize = SIDE_CELLS;
+const GRAVITY: f32 = 20.0;
+const DRY: f32 = 0.02;
+/// How fast the water becomes the great wave, per second.
+const WAVE_PULL: f32 = 14.0;
+
+/// What the game and the shaders see of the water: the state that the last finished step left.
+pub struct Water {
+    pub on: bool,
+    /// The place of the first cell's corner.
+    pub ox: f32, pub oz: f32,
+    /// What the shaders read: the surface, the foam and the flow.
+    pub out: Vec<[f32; 4]>,
+    deep: Vec<f32>,
+    /// Explosions that wait for the next step.
+    splashes: Vec<Splash>,
+    pub ms: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Splash { x: f32, z: f32, r: f32, force: f32 }
+
+/// The water itself. It moves on a thread of its own, while the game reads `Water`.
+pub struct Basin {
+    on: bool, ox: f32, oz: f32,
+    /// The depth, the flow through each cell's left and near side, the bed, the bed without rocks, and the foam.
+    d: Vec<f32>, u: Vec<f32>, w: Vec<f32>, bed: Vec<f32>, plain: Vec<f32>, foam: Vec<f32>,
+    fx: Vec<f32>, fz: Vec<f32>, spare: Vec<f32>,
+    out: Vec<[f32; 4]>,
+    phase: usize, late: f32,
+    ms: f32,
+}
+
+impl Water {
+    pub fn new() -> Water {
+        Water { on: false, ox: 0.0, oz: 0.0, out: vec![[0.0; 4]; N * N], deep: vec![0.0; N * N], splashes: Vec::new(), ms: 0.0 }
+    }
+
+    fn cell(&self, x: f32, z: f32) -> Option<usize> {
+        let (gx, gz) = ((x - self.ox) / WATER_CELL, (z - self.oz) / WATER_CELL);
+        if !self.on || gx < 1.0 || gz < 1.0 || gx >= (N - 1) as f32 || gz >= (N - 1) as f32 { return None; }
+        Some(gz as usize * N + gx as usize)
+    }
+
+    /// The surface, the depth and the flow at a place.
+    pub fn at(&self, x: f32, z: f32) -> (f32, f32, f32, f32) {
+        match self.cell(x, z) {
+            Some(k) => { let o = self.out[k]; (o[0], if self.deep[k] < DRY { 0.0 } else { self.deep[k] }, o[2], o[3]) }
+            None => (-99.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    pub fn foam_at(&self, x: f32, z: f32) -> f32 {
+        match self.cell(x, z) { Some(k) => self.out[k][1], None => 0.0 }
+    }
+
+    /// An explosion presses the water down and drives it away.
+    pub fn splash(&mut self, x: f32, z: f32, r: f32, force: f32) {
+        if self.on { self.splashes.push(Splash { x, z, r, force }); }
+    }
+
+    pub fn take_splashes(&mut self) -> Vec<Splash> { std::mem::take(&mut self.splashes) }
+
+    /// Takes over what the basin has finished.
+    pub fn show(&mut self, basin: &mut Basin) {
+        self.on = basin.on;
+        self.ms = basin.ms;
+        if !basin.on { return; }
+        self.ox = basin.ox;
+        self.oz = basin.oz;
+        std::mem::swap(&mut self.out, &mut basin.out);
+        self.deep.copy_from_slice(&basin.d);
+    }
+}
+
+impl Basin {
+    pub fn new() -> Basin {
+        let z = || vec![0.0f32; N * N];
+        Basin { on: false, ox: 0.0, oz: 0.0, d: z(), u: z(), w: z(), bed: z(), plain: z(), foam: z(), fx: z(), fz: z(), spare: z(), out: vec![[0.0; 4]; N * N], phase: 0, late: 0.0, ms: 0.0 }
+    }
+
+    fn fill(&mut self, k: usize, field: &Field) {
+        let (x, z) = (self.ox + ((k % N) as f32 + 0.5) * WATER_CELL, self.oz + ((k / N) as f32 + 0.5) * WATER_CELL);
+        self.plain[k] = plain(x, z);
+        self.bed[k] = self.plain[k];
+        self.d[k] = (field.sea + field.surge_at(x, z) - self.plain[k]).max(0.0);
+        self.u[k] = 0.0; self.w[k] = 0.0; self.foam[k] = 0.0;
+    }
+
+    /// Moves the cells along with the hero, by whole cells.
+    fn follow(&mut self, field: &Field) {
+        let half = N as f32 * WATER_CELL * 0.5;
+        let (gx, gz) = (((field.hero.0 - half) / WATER_CELL).floor(), ((field.hero.1 - half) / WATER_CELL).floor());
+        let (dx, dz) = (gx as i32 - (self.ox / WATER_CELL).round() as i32, gz as i32 - (self.oz / WATER_CELL).round() as i32);
+        let far = dx.abs() >= N as i32 / 2 || dz.abs() >= N as i32 / 2;
+        if self.on && dx.abs() < 6 && dz.abs() < 6 { return; }
+        self.ox = gx * WATER_CELL;
+        self.oz = gz * WATER_CELL;
+        if !self.on || far { for k in 0..N * N { self.fill(k, field); } return; }
+        for list in [&mut self.d, &mut self.u, &mut self.w, &mut self.plain, &mut self.foam] {
+            for z in 0..N as i32 {
+                for x in 0..N as i32 {
+                    let (a, b) = (x + dx, z + dz);
+                    self.spare[(z * N as i32 + x) as usize] = if a >= 0 && b >= 0 && a < N as i32 && b < N as i32 { list[(b * N as i32 + a) as usize] } else { 0.0 };
+                }
+            }
+            std::mem::swap(list, &mut self.spare);
+        }
+        for z in 0..N as i32 {
+            for x in 0..N as i32 {
+                let (a, b) = (x + dx, z + dz);
+                if a < 0 || b < 0 || a >= N as i32 || b >= N as i32 { self.fill((z * N as i32 + x) as usize, field); }
+            }
+        }
+    }
+
+    /// `rocks` are the things that stand in the water: place, radius and height.
+    #[inline(never)]
+    pub fn step(&mut self, dt: f32, field: &Field, rocks: &[(f32, f32, f32, f32)], splashes: &[Splash]) {
+        let need = field.sea > -3.6 || field.surge.height > 0.01;
+        if !need { self.on = false; return; }
+        if dt <= 0.0 { return; }
+        let start = std::time::Instant::now();
+        self.follow(field);
+        self.on = true;
+        self.phase = (self.phase + 1) & 3;
+        self.bed.copy_from_slice(&self.plain);
+        for (x, z, r, high) in rocks.iter() {
+            let (cx, cz) = ((x - self.ox) / WATER_CELL, (z - self.oz) / WATER_CELL);
+            let reach = r / WATER_CELL + 0.5;
+            if cx < reach + 1.0 || cz < reach + 1.0 || cx > N as f32 - reach - 2.0 || cz > N as f32 - reach - 2.0 { continue; }
+            for gz in (cz - reach) as usize..(cz + reach) as usize + 1 {
+                for gx in (cx - reach) as usize..(cx + reach) as usize + 1 {
+                    let (a, b) = (gx as f32 + 0.5 - cx, gz as f32 + 0.5 - cz);
+                    if a * a + b * b < reach * reach { self.bed[gz * N + gx] += *high; }
+                }
+            }
+        }
+        for s in splashes.iter() { self.splash(s.x, s.z, s.r, s.force); }
+        let steps = ((dt * if field.surge.height > 5.0 { 95.0 } else { 58.0 }).ceil() as usize).clamp(1, 3);
+        let h = dt / steps as f32;
+        for _ in 0..steps { self.flow(h); self.fall(h); }
+        self.pull(dt, field);
+        // The foam changes slowly, so it only moves in every second frame.
+        self.late += dt;
+        if self.phase & 1 == 0 { self.froth(self.late); self.late = 0.0; }
+        self.show();
+        self.ms += (start.elapsed().as_secs_f32() * 1000.0 - self.ms) * 0.1;
+    }
+
+    /// The slope of the surface moves the water, and the flow carries itself along.
+    #[inline(never)]
+    fn flow(&mut self, h: f32) {
+        let k = h / WATER_CELL;
+        for z in 1..N - 1 {
+            let row = z * N;
+            for i in row + 1..row + N - 1 {
+                let (here, high) = (self.d[i], self.d[i] + self.bed[i]);
+                {
+                    let (d, e) = (self.d[i - 1], self.d[i - 1] + self.bed[i - 1]);
+                    self.u[i] = if (d < DRY && e >= high) || (here < DRY && high >= e) { 0.0 } else {
+                        let v = self.u[i];
+                        let a = 0.25 * (self.w[i] + self.w[i - 1] + self.w[i + N] + self.w[i + N - 1]);
+                        let along = if v > 0.0 { v - self.u[i - 1] } else { self.u[i + 1] - v };
+                        let across = if a > 0.0 { v - self.u[i - N] } else { self.u[i + N] - v };
+                        let rub = 1.0 / (1.0 + h * (0.03 + 0.10 * v.abs() / (0.3 + d.max(here))));
+                        ((v - k * (v * along + a * across) - k * GRAVITY * (high - e)) * rub).clamp(-42.0, 42.0)
+                    };
+                }
+                {
+                    let (d, e) = (self.d[i - N], self.d[i - N] + self.bed[i - N]);
+                    self.w[i] = if (d < DRY && e >= high) || (here < DRY && high >= e) { 0.0 } else {
+                        let v = self.w[i];
+                        let a = 0.25 * (self.u[i] + self.u[i - N] + self.u[i + 1] + self.u[i - N + 1]);
+                        let along = if v > 0.0 { v - self.w[i - N] } else { self.w[i + N] - v };
+                        let across = if a > 0.0 { v - self.w[i - 1] } else { self.w[i + 1] - v };
+                        let rub = 1.0 / (1.0 + h * (0.03 + 0.10 * v.abs() / (0.3 + d.max(here))));
+                        ((v - k * (v * along + a * across) - k * GRAVITY * (high - e)) * rub).clamp(-42.0, 42.0)
+                    };
+                }
+            }
+        }
+    }
+
+    /// The water goes where the flow takes it. None is lost on the way.
+    #[inline(never)]
+    fn fall(&mut self, h: f32) {
+        let k = h / WATER_CELL;
+        for i in N..N * N {
+            let (u, w) = (self.u[i], self.w[i]);
+            self.fx[i] = u * if u > 0.0 { self.d[i - 1] } else { self.d[i] };
+            self.fz[i] = w * if w > 0.0 { self.d[i - N] } else { self.d[i] };
+        }
+        for z in 1..N - 1 {
+            for i in z * N + 1..z * N + N - 1 {
+                self.d[i] = (self.d[i] - k * (self.fx[i + 1] - self.fx[i] + self.fz[i + N] - self.fz[i])).max(0.0);
+            }
+        }
+    }
+
+    /// At the edge, the water follows the sea outside, which is only a formula. Inside, it follows it a little.
+    /// This is slow, so the rows take turns. The great wave can't wait for that: rows that show it at different times
+    /// would make a comb of it, which trembles.
+    #[inline(never)]
+    fn pull(&mut self, dt: f32, field: &Field) {
+        let (inside, edge) = (1.0 - (-dt * 4.0 * 1.1).exp(), 1.0 - (-dt * 4.0 * 9.0).exp());
+        let fast = 1.0 - (-dt * WAVE_PULL).exp();
+        let surge = field.surge.height > 0.01;
+        for z in 0..N {
+            let turn = z & 3 == self.phase;
+            if !turn && !surge { continue; }
+            for x in 0..N {
+                let i = z * N + x;
+                let (px, pz) = (self.ox + (x as f32 + 0.5) * WATER_CELL, self.oz + (z as f32 + 0.5) * WATER_CELL);
+                let wall = field.surge_at(px, pz);
+                let great = smooth(0.0, 4.0, wall);
+                if !turn && great <= 0.0 { continue; }
+                let mut k = fast * great;
+                if turn {
+                    let border = x.min(z).min(N - 1 - x).min(N - 1 - z) as f32;
+                    // Where the wave is, it alone leads the water.
+                    k += mix(edge, inside, smooth(4.0, 22.0, border)) * (1.0 - great);
+                }
+                let deep = (field.sea + wall - self.bed[i]).max(0.0);
+                self.d[i] += (deep - self.d[i]) * k;
+                if great > 0.0 && self.d[i] > 0.2 {
+                    let (dx, dz) = (px - field.surge.from.0, pz - field.surge.from.1);
+                    let v = field.surge.speed * (wall / 5.0).min(1.0) / ((dx * dx + dz * dz).sqrt() + 0.01);
+                    self.u[i] += (dx * v - self.u[i]) * k;
+                    self.w[i] += (dz * v - self.w[i]) * k;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn froth(&mut self, dt: f32) {
+        let fade = (-dt * 0.60).exp();
+        for z in 2..N - 2 {
+            for x in 2..N - 2 {
+                let i = z * N + x;
+                if self.d[i] < DRY { self.spare[i] = 0.0; continue; }
+                let (u, w) = (0.5 * (self.u[i] + self.u[i + 1]), 0.5 * (self.w[i] + self.w[i + N]));
+                // Where the foam came from.
+                let (a, b) = ((x as f32 - u * dt / WATER_CELL).clamp(1.0, N as f32 - 2.01), (z as f32 - w * dt / WATER_CELL).clamp(1.0, N as f32 - 2.01));
+                let (c, r) = (a as usize, b as usize);
+                let (s, t) = (a - c as f32, b - r as f32);
+                let j = r * N + c;
+                let came = mix(mix(self.foam[j], self.foam[j + 1], s), mix(self.foam[j + N], self.foam[j + N + 1], s), t);
+                let meet = (self.u[i] - self.u[i + 1] + self.w[i] - self.w[i + N]).max(0.0) / WATER_CELL;
+                let e = |k: usize| self.d[k] + self.bed[k];
+                let steep = ((e(i + 1) - e(i - 1)).abs() + (e(i + N) - e(i - N)).abs()) / (2.0 * WATER_CELL);
+                let made = ((meet - 0.9) * 0.22).clamp(0.0, 1.0).max(((steep - 0.42) * 1.5).clamp(0.0, 1.0)) * (self.d[i] * 3.0).min(1.0);
+                self.spare[i] = (came * fade).max(made);
+            }
+        }
+        std::mem::swap(&mut self.foam, &mut self.spare);
+    }
+
+    #[inline(never)]
+    fn show(&mut self) {
+        for z in 1..N - 1 {
+            for i in z * N + 1..z * N + N - 1 {
+                let u = 0.5 * (self.u[i] + self.u[i + 1]);
+                let w = 0.5 * (self.w[i] + self.w[i + N]);
+                let mut top = self.d[i] + self.bed[i];
+                if self.d[i] < DRY {
+                    // A dry cell takes the surface of its wet neighbours, so that the shore is smooth.
+                    let (mut sum, mut n) = (0.0f32, 0.0f32);
+                    for j in [i - 1, i + 1, i - N, i + N] { if self.d[j] >= DRY { sum += self.d[j] + self.bed[j]; n += 1.0; } }
+                    top = if n > 0.0 { sum / n } else { self.plain[i] - 0.25 };
+                }
+                self.out[i] = [top, self.foam[i], u, w];
+            }
+        }
+    }
+
+    fn splash(&mut self, x: f32, z: f32, r: f32, force: f32) {
+        let (cx, cz) = ((x - self.ox) / WATER_CELL, (z - self.oz) / WATER_CELL);
+        let reach = r / WATER_CELL + 1.0;
+        if cx < reach + 2.0 || cz < reach + 2.0 || cx > N as f32 - reach - 3.0 || cz > N as f32 - reach - 3.0 { return; }
+        for gz in (cz - reach) as usize..(cz + reach) as usize + 1 {
+            for gx in (cx - reach) as usize..(cx + reach) as usize + 1 {
+                let i = gz * N + gx;
+                let (a, b) = (gx as f32 + 0.5 - cx, gz as f32 + 0.5 - cz);
+                let d = (a * a + b * b).sqrt();
+                if d > reach || self.d[i] < DRY { continue; }
+                let k = 1.0 - d / reach;
+                self.d[i] *= 1.0 - 0.55 * k;
+                self.u[i] += a / (d + 0.3) * force * k * 0.7;
+                self.w[i] += b / (d + 0.3) * force * k * 0.7;
+                self.foam[i] = self.foam[i].max(k.sqrt());
+            }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+toolchain/
+build/
+RATTLED.app/
+*.zip
+.DS_Store
+*.mp4

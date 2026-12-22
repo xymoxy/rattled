@@ -1,0 +1,525 @@
+//! What happens around the simulation: the title, levels, death, the camera and the text on the screen.
+
+use crate::audio::NO_SOUNDS;
+use crate::horde::Sight;
+use crate::gfx::*;
+use crate::math::*;
+use crate::sim::*;
+use crate::text::*;
+use crate::world::{CAMERA, STAGES, STAGE_NAMES};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State { Title, Play, Choose, Paused, Dead }
+
+/// What the keyboard and the mouse did in this frame.
+#[derive(Clone, Copy)]
+pub struct Keys {
+    pub x: f32, pub z: f32, pub turn: f32, pub drag: f32, pub tilt: f32,
+    /// How much closer the camera goes in this frame. Below 0 it goes away.
+    pub zoom: f32,
+    pub dash: bool, pub fly: bool, pub burst: bool, pub enter: bool, pub escape: bool,
+    /// 1, 2 or 3 for a card, 1 to 4 for a crowd, and 0 for none.
+    pub card: usize,
+    /// Where the mouse was clicked, in pixels.
+    pub click: Option<(f32, f32)>,
+    pub mouse: (f32, f32),
+}
+pub const NO_KEYS: Keys = Keys { x: 0.0, z: 0.0, turn: 0.0, drag: 0.0, tilt: 0.0, zoom: 0.0, dash: false, fly: false, burst: false, enter: false, escape: false, card: 0, click: None, mouse: (-1.0, -1.0) };
+
+const NAMES: [(&str, &str); SKILLS] = [
+    ("Chain lightning", "Leaps, shocks and stuns"),
+    ("Star orb", "Bursts in crowds and burns"),
+    ("Blades of light", "Circle you and draw blood"),
+    ("Sky lance", "Falls from above, ignites"),
+    ("Shockwave", "Throws back and freezes"),
+    ("Power", "+25% damage"),
+    ("Tempo", "Weapons 15% faster"),
+    ("Agility", "You run faster"),
+    ("Vitality", "+25 health, full heal"),
+    ("Magnet", "Draws crystals from afar"),
+];
+
+/// How far the player can bring the camera closer and away, compared to its usual distance.
+/// The steepest view down at the hero, and how far the player can look up when the camera is on the ground.
+const STEEPEST: f32 = 1.30;
+const FLATTEST: f32 = 0.05;
+const SKYWARD: f32 = 0.45;
+const NEAREST: f32 = 0.35;
+const FARTHEST: f32 = 1.8;
+
+const WHITE: [f32; 4] = [0.96, 0.97, 1.0, 1.0];
+const SOFT: [f32; 4] = [0.96, 0.97, 1.0, 0.72];
+const CYAN: [f32; 4] = [0.45, 0.88, 1.0, 1.0];
+
+pub struct Game {
+    pub sim: Sim, pub state: State, pub bot: bool,
+    pub yaw: f32,
+    /// How far the player has moved the camera up from its usual place, or down.
+    tilt: f32,
+    pitch: f32, far: f32, at: V3,
+    pub clock: f32, since: f32, calm: f32, dying: f32,
+    cards: [usize; 3], hot: usize, bot_wait: f32,
+    pub sounds: Sounds,
+    /// The longest time that a player lived, in each mode.
+    pub best: [f32; MODES], pub new_best: bool,
+    /// The angle of the lens.
+    fov: f32,
+    /// How far below the middle of the picture the hero stands. 1 is the lower edge.
+    low: f32,
+    /// How far the camera has gone over to the view of the flight, and how it leans into a curve.
+    aloft: f32, risen: f32, lean: f32,
+    /// Whether the player has flown, and so needs no hint about it.
+    flown: bool,
+    /// The player's own zoom, and where it is on its way to.
+    zoom: f32, zoom_to: f32,
+    /// The seconds since the start of the fight. The camera begins close to the hero, and rises slowly.
+    age: f32,
+    /// How far the camera rises to look over a giant that stands before it.
+    lift: f32,
+    pub fps: f32, pub show_hud: bool,
+    /// False while the game is only tested, so that no record is saved.
+    pub keep: bool,
+    seed: u64,
+}
+
+pub fn add(a: &mut Sounds, b: &Sounds) {
+    a.zap += b.zap; a.boom += b.boom; a.kill += b.kill; a.gem += b.gem; a.hurt += b.hurt;
+    a.level += b.level; a.burst += b.burst; a.dash += b.dash; a.lance += b.lance;
+}
+
+const CROWD_NAMES: [&str; 4] = ["10,000", "100,000", "1 million", "10 million"];
+
+/// 10000 becomes 10,000.
+pub fn thousands(n: usize) -> String {
+    if n < 1000 { format!("{}", n) } else { format!("{},{:03}", thousands(n / 1000), n % 1000) }
+}
+fn clock_text(t: f32) -> String { format!("{}:{:02}", t as u32 / 60, t as u32 % 60) }
+fn best_path() -> String {
+    match std::env::var("HOME") { Ok(h) => format!("{}/Library/Application Support/RATTLED", h), Err(_) => String::new() }
+}
+
+impl Game {
+    pub fn new(seed: u64) -> Game {
+        let mut best = [0.0f32; MODES];
+        if let Ok(s) = std::fs::read_to_string(format!("{}/rekor.txt", best_path())) {
+            for (k, line) in s.lines().enumerate() { if k < MODES { best[k] = line.trim().parse().unwrap_or(0.0); } }
+        }
+        let mut sim = Sim::new(seed, 2);
+        sim.immortal = true;
+        Game {
+            sim, state: State::Title, bot: false, yaw: 0.0, tilt: 0.0, pitch: 0.30, far: 27.0, at: v3(0.0, 0.0, 0.0),
+            clock: 0.0, since: 0.0, calm: 0.0, dying: 0.0, cards: [usize::MAX; 3], hot: 0, bot_wait: 0.0, sounds: NO_SOUNDS,
+            best, new_best: false, fov: 1.02, low: 0.4, aloft: 0.0, risen: 0.0, lean: 0.0, flown: false, zoom: 1.0, zoom_to: 1.0, age: 0.0, lift: 0.0, fps: 0.0, show_hud: true, keep: true, seed,
+        }
+    }
+
+    pub fn start(&mut self, mode: usize) {
+        self.seed = self.seed * 6364136 + 1442695;
+        self.sim = Sim::new(self.seed, mode);
+        self.state = State::Play;
+        self.since = 0.0;
+        self.dying = 0.0;
+        self.calm = 0.0;
+        self.yaw = 0.0;
+        self.tilt = 0.0;
+        self.at = v3(0.0, ground(0.0, 0.0), 0.0);
+        self.new_best = false;
+        self.age = 0.0;
+        let (pitch, far, _) = self.place();
+        self.pitch = pitch;
+        self.far = far;
+    }
+
+    /// Ends the camera's rise at the start of a fight.
+    pub fn settle(&mut self) { self.age = 1000.0; }
+
+    /// Where the camera belongs in a fight: how high, how far, and how far below the middle the hero is seen.
+    fn place(&self) -> (f32, f32, f32) {
+        let s = &self.sim;
+        let l = &s.world.look;
+        let (high, away, raised, grown) = (l[CAMERA], l[CAMERA + 1], l[CAMERA + 2], s.grown);
+        // The horizon stays in the picture, because that is where one sees how many there are. Where the sky matters, the hero stands lower.
+        let (pitch, far, low) = ((high + 0.06 + 0.02 * (grown - 1.0)).min(0.50), 0.74 * away * grown.powf(0.62), 0.26 + 0.36 * raised);
+        let risen = smooth(1.0, if s.full { 20.0 } else { 48.0 }, self.age);
+        let (pitch, far, low) = (mix(if s.full { 0.24 } else { 0.15 }, pitch, risen), mix(if s.full { 0.45 * away } else { 11.5 }, far, risen), mix(0.42, low, risen));
+        (pitch, far, low)
+    }
+
+    /// How wild the music should be.
+    pub fn heat(&self) -> f32 {
+        match self.state {
+            State::Title => 0.22,
+            State::Dead => 0.05,
+            _ => (0.30 + self.sim.count() as f32 / 10000.0 * 0.75).min(1.0),
+        }
+    }
+    pub fn muffle(&self) -> f32 {
+        match self.state { State::Choose | State::Paused => 0.75, State::Dead => 0.45, _ => (self.sim.slow * 0.8).min(0.7) }
+    }
+
+    fn choose(&mut self, k: usize) {
+        if self.cards[k] == usize::MAX { return; }
+        self.sim.learn(self.cards[k]);
+        self.state = State::Play;
+        self.since = 0.0;
+    }
+
+    #[inline(never)]
+    pub fn update(&mut self, dt: f32, keys: &Keys, w: f32, h: f32) {
+        self.since += dt;
+        self.zoom_to = (self.zoom_to * (-keys.zoom).exp()).clamp(NEAREST, FARTHEST);
+        self.zoom += (self.zoom_to - self.zoom) * (1.0 - (-dt * 9.0).exp());
+        let mut input = Input { x: 0.0, z: 0.0, dash: false, burst: false, fly: false };
+        self.yaw = turn(0.0, self.yaw + keys.turn * dt * 1.9 + keys.drag);
+        if self.state != State::Title { self.tilt = (self.tilt + keys.tilt).clamp(FLATTEST - SKYWARD - self.pitch, STEEPEST - self.pitch); }
+        match self.state {
+            State::Title => {
+                input = self.sim.autopilot();
+                input.fly = false;
+                self.yaw = turn(0.0, self.yaw + dt * 0.055);
+                if self.sim.hero.charge >= 1.0 && self.sim.time > 6.0 { self.sim.burst(); }
+                let mut mode = if keys.enter { 0 } else { usize::MAX };
+                if keys.card > 0 { mode = keys.card; }
+                if let Some(p) = keys.click { mode = self.mode_at(p, w, h); }
+                self.hot = self.mode_at(keys.mouse, w, h);
+                if mode < MODES { self.start(mode); return; }
+            }
+            State::Play => {
+                if self.bot {
+                    input = self.sim.autopilot();
+                    if self.sim.hero.charge >= 1.0 && self.sim.hero.hp < self.sim.hero.max_hp * 0.6 { self.sim.burst(); }
+                } else {
+                    let (s, c) = (self.yaw.sin(), self.yaw.cos());
+                    // Ahead is where the camera looks.
+                    input.x = keys.z * s - keys.x * c;
+                    input.z = keys.z * c + keys.x * s;
+                    input.dash = keys.dash;
+                    input.fly = keys.fly;
+                    if keys.burst && self.sim.hero.charge >= 1.0 { self.sim.burst(); }
+                }
+                if keys.escape { self.state = State::Paused; self.since = 0.0; }
+                else if self.sim.hero.hp <= 0.0 {
+                    self.state = State::Dead;
+                    self.since = 0.0;
+                    self.sim.slow = 1.0;
+                    self.sounds.burst += 1;
+                    self.save();
+                } else if self.sim.picks > 0 && self.sim.slow < 0.1 {
+                    self.cards = self.sim.offer();
+                    if self.cards[0] == usize::MAX { self.sim.picks = 0; }
+                    else { self.state = State::Choose; self.since = 0.0; self.bot_wait = 0.7; }
+                }
+            }
+            State::Choose => {
+                self.hot = self.card_at(keys.mouse, w, h);
+                let mut k = keys.card;
+                if let Some(p) = keys.click { k = self.card_at(p, w, h); }
+                if self.bot { self.bot_wait -= dt; if self.bot_wait < 0.0 { k = 1; } }
+                if k > 0 && k < 4 && self.since > 0.25 { self.choose(k - 1); }
+            }
+            State::Paused => { if keys.escape || keys.enter || keys.click.is_some() { self.state = State::Play; } }
+            State::Dead => {
+                self.dying = (self.dying + dt * 0.6).min(1.0);
+                if self.since > 1.2 {
+                    if keys.enter || keys.click.is_some() { let mode = self.sim.mode; self.start(mode); return; }
+                    if keys.escape { *self = Game { bot: self.bot, show_hud: self.show_hud, keep: self.keep, ..Game::new(self.seed + 3) }; return; }
+                }
+            }
+        }
+        // Time stands almost still while the player chooses.
+        let still = self.state == State::Choose || self.state == State::Paused;
+        self.calm += (if still { 1.0 } else { 0.0 } - self.calm) * (1.0 - (-dt * if still { 9.0 } else { 6.0 }).exp());
+        let s = &mut self.sim;
+        s.slow = (s.slow - dt * 0.75).max(0.0);
+        s.shake = (s.shake - dt * 1.7).max(0.0);
+        s.white *= (-dt * 6.0).exp();
+        let slowed = smooth(0.0, 0.7, s.slow);
+        let scale = mix(1.0, 0.16, slowed) * (1.0 - self.calm);
+        self.clock += dt * (0.15 + 0.85 * scale);
+        if self.state == State::Play { self.age += dt; }
+        let step = if self.state == State::Paused { 0.0 } else { dt * scale };
+        if step > 1e-5 {
+            s.step(step, &input);
+            let heard = s.sounds;
+            if self.state == State::Title { self.sounds.burst = 0; } else { add(&mut self.sounds, &heard); }
+        }
+        // The camera follows with a little delay.
+        if s.hero.fly > 3.0 { self.flown = true; }
+        let aloft = if s.hero.flying || s.hero.fly > 3.0 { 1.0 } else { 0.0 };
+        self.aloft += (aloft - self.aloft) * (1.0 - (-dt * if aloft > 0.5 { 1.7 } else { 2.0 }).exp());
+        // How fast the hero moves sideways in the picture.
+        let aside = s.hero.vz * self.yaw.sin() - s.hero.vx * self.yaw.cos();
+        self.lean += (aside * 0.011 * self.aloft - self.lean) * (1.0 - (-dt * 3.0).exp());
+        let k = 1.0 - (-dt * 9.0).exp();
+        let to = s.hero_place();
+        self.at = self.at.add(to.sub(self.at).mul(k));
+        self.risen += (s.hero.fly - self.risen) * k;
+        // Each stage has its own place for the camera, and a larger crowd moves it away and up.
+        let grown = s.grown;
+        s.view = (grown * self.zoom.max(1.0)).min(4.6);
+        self.fov = s.world.look[CAMERA + 3];
+        let high = s.world.look[CAMERA];
+        let (pitch, far, low) = match self.state {
+            State::Title => (high * 0.6 + 0.06 * (grown - 1.0), 25.0 * grown, 0.62),
+            State::Dead => (0.33, 15.0 * grown.sqrt(), 0.30),
+            _ => {
+                let (pitch, far, low) = self.place();
+                // Close by it looks from behind the hero, and from afar it looks down on the crowd.
+                let near = smooth(1.0, NEAREST, self.zoom);
+                (pitch * (1.0 - 0.45 * near) + 0.20 * smooth(1.0, FARTHEST, self.zoom), far * (1.0 - 0.1 * slowed) * self.zoom, low + 0.12 * near)
+            }
+        };
+        let k = 1.0 - (-dt * if self.zoom_to != self.zoom { 6.0 } else { 2.2 }).exp();
+        self.pitch += (pitch - self.pitch) * k;
+        self.far += (far - self.far) * k;
+        self.low += (low - self.low) * k;
+        // Giants that stand between the camera and the player would fill the picture.
+        let (eye, to) = (self.sim.cam, self.at);
+        let (dx, dz) = (to.x - eye.x, to.z - eye.z);
+        let long = (dx * dx + dz * dz).max(1.0);
+        let mut over = 0.0f32;
+        let giants = self.sim.enemies.iter().filter(|e| e.radius >= 1.2).map(|e| (e.x, e.y + e.hop, e.z, e.radius));
+        let skulls = self.sim.decor.iter().filter(|d| d.kind == 6).map(|d| (d.x, ground(d.x, d.z), d.z, d.radius));
+        for (x, y, z, radius) in giants.chain(skulls) {
+            let along = ((x - eye.x) * dx + (z - eye.z) * dz) / long;
+            if along < -0.15 || along > 0.8 { continue; }
+            let aside = ((x - eye.x) * dz - (z - eye.z) * dx).abs() / long.sqrt();
+            if aside > radius * 1.6 { continue; }
+            // The line of sight comes down toward the player, so the camera has to rise more for one that is farther away.
+            let line = eye.y - self.lift + (to.y - eye.y + self.lift) * along.max(0.0);
+            let need = y + radius * 2.6 + 1.0 - line;
+            if need > 0.0 { over = over.max(need / (1.0 - along.max(0.0)).max(0.35)); }
+        }
+        let k = 1.0 - (-dt * if over > self.lift { 5.0 } else { 1.2 }).exp();
+        // More than this would turn the picture into a map.
+        let most = 0.16 * self.far * (1.0 - 0.5 * self.aloft);
+        self.lift += (over.min(most) - self.lift) * k;
+    }
+
+    fn save(&mut self) {
+        let k = self.sim.mode;
+        if self.bot || !self.keep || self.sim.time <= self.best[k] { return; }
+        self.best[k] = self.sim.time;
+        self.new_best = true;
+        let p = best_path();
+        if std::fs::create_dir_all(&p).is_err() { return; }
+        let mut lines = String::new();
+        for b in self.best.iter() { lines.push_str(&format!("{}\n", b)); }
+        if std::fs::write(format!("{}/rekor.txt", p), lines).is_err() { eprintln!("RATTLED: can't save the record"); }
+    }
+
+    /// The camera behind and above the hero.
+    pub fn camera(&mut self) -> Camera {
+        let wanted = self.pitch + self.tilt;
+        let (yaw, pitch) = (self.yaw, wanted.clamp(FLATTEST, STEEPEST));
+        // When the camera can't go any lower, it looks up instead.
+        let (steeper, upward) = (self.tilt.max(0.0), (FLATTEST - wanted).max(0.0));
+        let fwd = v3(yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos());
+        let k = self.sim.shake * self.sim.shake * 0.42;
+        let t = self.clock * 1.0;
+        let shake = v3((t * 61.0).sin() * k, (t * 53.0 + 1.0).sin() * k, (t * 47.0 + 2.0).sin() * k);
+        // It belongs to the ground under the hero. Whoever flies up leaves the ground and comes nearer to the camera, which
+        // follows him on the ground.
+        let base = self.at.sub(v3(0.0, self.risen, 0.0));
+        let at = base.add(v3(yaw.sin(), 0.0, yaw.cos()).mul(self.far * 0.15)).add(v3(0.0, 1.4, 0.0));
+        let mut eye = at.sub(fwd.mul(self.far)).add(shake);
+        eye.y = eye.y.max(ground(eye.x, eye.z).max(self.sim.world.sea) + 1.2);
+        // A great wave lifts the camera over it.
+        let (top, deep, _, _) = self.sim.water.at(eye.x, eye.z);
+        if deep > 0.1 { eye.y = eye.y.max(top + 2.5); }
+        eye.y += self.lift;
+        // It looks so that the hero is where he belongs in the picture. The horizon stays in sight, because the far swarm reaches it.
+        let (dx, dz) = (base.x - eye.x, base.z - eye.z);
+        let beside = (dx * dx + dz * dz).sqrt();
+        let half = (self.fov * 0.5).tan();
+        let mut look = ((eye.y - base.y - 1.2).atan2(beside) - (self.low * (1.0 - 0.7 * steeper).max(0.25) * half).atan()).min((0.70 * half).atan() + 2.0 * steeper);
+        if self.aloft > 0.001 {
+            // The hero drifts back toward the camera, to a little less than half of the way.
+            let reach = (0.46 * self.far).max(12.5);
+            // The camera sinks a little to meet him. From high above him the horizon would be out of the picture.
+            let floor = ground(eye.x, eye.z).max(self.sim.world.sea) + 1.2;
+            let sunk = eye.y.min((self.at.y + 1.2 + (0.46 + 0.8 * steeper).min(0.95) * reach).max(floor));
+            eye.y += (sunk - eye.y) * self.aloft;
+            let over = eye.y - self.at.y;
+            let slide = (beside - (reach * reach - over * over).max(36.0).sqrt()).max(0.0) * self.aloft;
+            eye.x += yaw.sin() * slide;
+            eye.z += yaw.cos() * slide;
+            // It turns only as far as it must to keep the whole hero in the picture.
+            let down = (over - 1.2).atan2(beside - slide);
+            look = look.max(down - (0.46 * half).atan()).min(down + (0.22 * half).atan());
+        }
+        if upward > 0.0 {
+            // The hero stays at the lower edge of the picture.
+            let (dx, dz) = (self.at.x - eye.x, self.at.z - eye.z);
+            let down = (eye.y - self.at.y - 1.2).atan2((dx * dx + dz * dz).sqrt());
+            look = look.min((look - upward).max(down - (0.62 * half).atan()));
+        }
+        let fwd = v3(yaw.sin() * look.cos(), -look.sin(), yaw.cos() * look.cos());
+        let right = fwd.cross(v3(0.0, 1.0, 0.0)).norm();
+        let roll = self.sim.shake * self.sim.shake * 0.02 * (t * 43.0).sin() + self.lean;
+        let up = right.cross(fwd).add(right.mul(roll)).norm();
+        let c = Camera { eye, fwd, right: fwd.cross(up).norm(), up, fov: self.fov };
+        self.sim.cam = c.eye;
+        self.sim.cam_right = c.right;
+        self.sim.cam_fwd = v3(yaw.sin(), 0.0, yaw.cos());
+        c
+    }
+
+    pub fn draw(&mut self, gfx: &mut Gfx, font: &Font, out: crate::objc::Id, drawable: crate::objc::Id, w: f32, h: f32) {
+        let cam = self.camera();
+        let ty = (cam.fov * 0.5).tan();
+        let grown = self.sim.view;
+        self.sim.sight = Sight {
+            eye: cam.eye, fwd: cam.fwd, right: cam.right, up: cam.up, tx: ty * w / h, ty, center: (self.sim.hero.x, self.sim.hero.z), curve: self.sim.curve(),
+            reach: 4000.0, models: (110.0 + 75.0 * (grown - 1.0)) * (0.5 + 0.5 * gfx.detail),
+        };
+        let mut ui = Ui::new();
+        self.hud(&mut ui, font, w, h);
+        gfx.frame(&self.sim, &cam, &ui, out, drawable, self.clock, (self.sim.slow * 1.4).min(1.0).max(self.calm * 0.6), self.dying);
+    }
+
+    // ------------------------------------------------------------ text
+
+    /// The place of a card, in pixels.
+    fn card(k: usize, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let u = (h / 982.0).min(w / 1300.0);
+        let (cw, ch, gap) = (300.0 * u, 214.0 * u, 26.0 * u);
+        (w * 0.5 + (k as f32 - 1.5) * cw + (k as f32 - 1.0) * gap, h * 0.60 - ch * 0.5, cw, ch)
+    }
+    fn card_at(&self, p: (f32, f32), w: f32, h: f32) -> usize {
+        for k in 0..3 {
+            let (x, y, cw, ch) = Game::card(k, w, h);
+            if self.cards[k] != usize::MAX && p.0 >= x && p.0 <= x + cw && p.1 >= y && p.1 <= y + ch { return k + 1; }
+        }
+        0
+    }
+
+    /// The place of the button for crowd `k` of the title.
+    fn crowd_button(k: usize, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let u = (h / 982.0).min(w / 1300.0);
+        let (bw, bh, gap) = (190.0 * u, 58.0 * u, 16.0 * u);
+        (w * 0.5 + (k as f32 - 2.0) * bw + (k as f32 - 1.5) * gap, h * 0.765 - bh * 0.5, bw, bh)
+    }
+    /// The mode that a click at `p` starts. Next to the buttons it is the usual one.
+    fn mode_at(&self, p: (f32, f32), w: f32, h: f32) -> usize {
+        for k in 0..4 {
+            let (x, y, bw, bh) = Game::crowd_button(k, w, h);
+            if p.0 >= x && p.0 <= x + bw && p.1 >= y && p.1 <= y + bh { return k + 1; }
+        }
+        0
+    }
+
+    pub fn label(ui: &mut Ui, font: &Font, s: &str, x: f32, y: f32, size: f32, align: f32, c: [f32; 4]) {
+        // A shadow keeps the letters readable over fire.
+        let d = (size * 0.06).max(1.0);
+        ui.text(font, s, x + d * 0.4, y + d, size, align, [0.0, 0.0, 0.0, c[3] * 0.75]);
+        ui.text(font, s, x, y, size, align, c);
+    }
+
+    #[inline(never)]
+    fn hud(&self, ui: &mut Ui, font: &Font, w: f32, h: f32) {
+        let u = (h / 982.0).min(w / 1300.0);
+        let s = &self.sim;
+        let mid = w * 0.5;
+        if !self.show_hud { return; }
+        let speed = if self.fps > 0.0 { format!("   {} FPS", (self.fps + 0.5) as u32) } else { String::new() };
+        let counts = format!("{} enemies{}", thousands(s.count()), speed);
+        Game::label(ui, font, &counts, w - 22.0 * u, h - 24.0 * u, 17.0 * u, 1.0, SOFT);
+        match self.state {
+            State::Title => {
+                let glow = 0.40 + 0.08 * (self.since * 1.3).sin();
+                ui.halo(mid, h * 0.27, 1000.0 * u, 380.0 * u, [1.0, 0.26, 0.05, glow]);
+                ui.title(font, mid, h * 0.27, 170.0 * u, [1.0, 1.0, 1.0, 1.0], true);
+                Game::label(ui, font, "Enter   Start", mid, h * 0.685, 30.0 * u, 0.5, WHITE);
+                for k in 0..4 {
+                    let (x, y, bw, bh) = Game::crowd_button(k, w, h);
+                    let hot = self.hot == k + 1;
+                    ui.panel(x, y, bw, bh, 12.0 * u, [0.02, 0.02, 0.04, 0.62], if hot { 1.0 } else { 0.28 }, 1.5 * u);
+                    ui.text(font, &format!("{}", k + 1), x + 20.0 * u, y + 37.0 * u, 18.0 * u, 0.0, CYAN);
+                    ui.text(font, CROWD_NAMES[k], x + bw * 0.5 + 10.0 * u, y + 38.0 * u, 23.0 * u, 0.5, WHITE);
+                }
+                Game::label(ui, font, "WASD run    Shift dash, hold to fly    Space burst    Drag look    Q E turn    Scroll zoom    F full screen    M sound", mid, h * 0.90, 18.0 * u, 0.5, SOFT);
+                if self.best[0] > 0.0 { Game::label(ui, font, &format!("Best {}", clock_text(self.best[0])), mid, h * 0.575, 18.0 * u, 0.5, SOFT); }
+                return;
+            }
+            _ => {}
+        }
+        // The name of a new stage.
+        let t = s.world.since;
+        if self.state == State::Play && s.world.stage < STAGES && t < 4.0 && s.time > 0.5 {
+            let a = smooth(0.2, 0.9, t) * smooth(4.0, 3.0, t);
+            Game::label(ui, font, STAGE_NAMES[s.world.stage], mid, h * 0.24, 62.0 * u, 0.5, [1.0, 1.0, 1.0, a]);
+        }
+        if self.state == State::Play && s.can_fly() && !self.flown && s.time > 6.0 {
+            Game::label(ui, font, "Hold Shift to fly", mid, h - 118.0 * u, 26.0 * u, 0.5, [1.0, 0.80, 0.42, 0.75 + 0.25 * (self.since * 4.0).sin()]);
+        }
+        // Experience runs along the top edge.
+        let part = (s.xp / s.need()).clamp(0.0, 1.0);
+        ui.panel(0.0, 0.0, w, 6.0 * u, 0.0, [0.0, 0.0, 0.0, 0.45], 0.0, 0.0);
+        ui.panel(0.0, 0.0, w * part, 6.0 * u, 0.0, CYAN, 0.0, 0.0);
+        Game::label(ui, font, &clock_text(s.time), mid, 44.0 * u, 40.0 * u, 0.5, WHITE);
+        Game::label(ui, font, &format!("{} kills", thousands(s.kills as usize)), mid, 80.0 * u, 18.0 * u, 0.5, SOFT);
+        Game::label(ui, font, &format!("Level {}", s.level), w - 22.0 * u, 36.0 * u, 22.0 * u, 1.0, WHITE);
+        // Health, and the charge of the great burst under it.
+        let bw = 380.0 * u;
+        let (x, y) = (mid - bw * 0.5, h - 62.0 * u);
+        let health = (s.hero.hp / s.hero.max_hp).clamp(0.0, 1.0);
+        let hc = if health > 0.35 { [0.93, 0.95, 1.0, 0.95] } else { [1.0, 0.24, 0.12, 1.0] };
+        ui.panel(x - 3.0 * u, y - 3.0 * u, bw + 6.0 * u, 18.0 * u, 9.0 * u, [0.0, 0.0, 0.0, 0.55], 0.0, 0.0);
+        if health > 0.0 { ui.panel(x, y, (bw * health).max(12.0 * u), 12.0 * u, 6.0 * u, hc, 0.0, 0.0); }
+        let ready = s.hero.charge >= 1.0;
+        // The strength to fly, which has to come back before it can be used again.
+        if s.can_fly() {
+            let top = y - 13.0 * u;
+            let gold = [1.0, 0.74, 0.28, if s.hero.flying || s.hero.air > 0.12 { 1.0 } else { 0.45 }];
+            ui.panel(x - 3.0 * u, top - 3.0 * u, bw + 6.0 * u, 12.0 * u, 6.0 * u, [0.0, 0.0, 0.0, 0.55], 0.0, 0.0);
+            if s.hero.air > 0.02 { ui.panel(x, top, (bw * s.hero.air).max(6.0 * u), 6.0 * u, 3.0 * u, gold, 0.0, 0.0); }
+        }
+        ui.panel(x - 3.0 * u, y + 19.0 * u, bw + 6.0 * u, 12.0 * u, 6.0 * u, [0.0, 0.0, 0.0, 0.55], 0.0, 0.0);
+        if s.hero.charge > 0.02 { ui.panel(x, y + 22.0 * u, (bw * s.hero.charge).max(6.0 * u), 6.0 * u, 3.0 * u, CYAN, 0.0, 0.0); }
+        if ready && self.state == State::Play {
+            let a = 0.7 + 0.3 * (self.since * 5.0).sin();
+            Game::label(ui, font, "Space", mid, y - if s.can_fly() { 36.0 } else { 24.0 } * u, 22.0 * u, 0.5, [CYAN[0], CYAN[1], CYAN[2], a]);
+        }
+        match self.state {
+            State::Choose => {
+                let a = (self.since * 5.0).min(1.0);
+                ui.panel(0.0, 0.0, w, h, 0.0, [0.01, 0.01, 0.02, 0.42 * a], 0.0, 0.0);
+                Game::label(ui, font, "Level up", mid, h * 0.40, 40.0 * u, 0.5, [1.0, 1.0, 1.0, a]);
+                for k in 0..3 {
+                    let id = self.cards[k];
+                    if id == usize::MAX { continue; }
+                    let (cx, cy, cw, ch) = Game::card(k, w, h);
+                    let hot = self.hot == k + 1;
+                    let cy = cy + (1.0 - smooth(0.0, 1.0, self.since * 4.0 - k as f32 * 0.25)) * 40.0 * u;
+                    ui.panel(cx, cy, cw, ch, 16.0 * u, [0.025, 0.035, 0.06, 0.88 * a], if hot { 1.0 } else { 0.30 } * a, 1.5 * u);
+                    let m = cx + cw * 0.5;
+                    ui.text(font, &format!("{}", k + 1), m, cy + 34.0 * u, 20.0 * u, 0.5, [CYAN[0], CYAN[1], CYAN[2], a]);
+                    ui.text(font, NAMES[id].0, m, cy + 80.0 * u, 29.0 * u, 0.5, [1.0, 1.0, 1.0, a]);
+                    ui.text(font, NAMES[id].1, m, cy + 118.0 * u, 18.0 * u, 0.5, [0.96, 0.97, 1.0, 0.75 * a]);
+                    // One mark for each level. The new one is bright.
+                    for j in 0..MAX_LEVEL {
+                        let c = if j < s.skills[id] { [0.96, 0.97, 1.0, 0.8 * a] } else if j == s.skills[id] { [CYAN[0], CYAN[1], CYAN[2], a] } else { [1.0, 1.0, 1.0, 0.16 * a] };
+                        ui.panel(m + (j as f32 - 3.0) * 27.0 * u + 3.0 * u, cy + 164.0 * u, 21.0 * u, 6.0 * u, 3.0 * u, c, 0.0, 0.0);
+                    }
+                }
+            }
+            State::Paused => {
+                ui.panel(0.0, 0.0, w, h, 0.0, [0.01, 0.01, 0.02, 0.5], 0.0, 0.0);
+                Game::label(ui, font, "Paused", mid, h * 0.44, 54.0 * u, 0.5, WHITE);
+                Game::label(ui, font, "Esc   Resume", mid, h * 0.52, 24.0 * u, 0.5, SOFT);
+            }
+            State::Dead => {
+                let a = ((self.since - 0.7) * 1.6).clamp(0.0, 1.0);
+                ui.panel(0.0, 0.0, w, h, 0.0, [0.02, 0.0, 0.0, 0.38 * a], 0.0, 0.0);
+                Game::label(ui, font, "You fell", mid, h * 0.36, 78.0 * u, 0.5, [1.0, 0.93, 0.90, a]);
+                let line = format!("You lasted {} and destroyed {} enemies", clock_text(s.time), thousands(s.kills as usize));
+                Game::label(ui, font, &line, mid, h * 0.45, 26.0 * u, 0.5, [1.0, 1.0, 1.0, a]);
+                if self.new_best { Game::label(ui, font, "New record", mid, h * 0.50, 24.0 * u, 0.5, [CYAN[0], CYAN[1], CYAN[2], a]); }
+                Game::label(ui, font, "Enter   Try again", mid, h * 0.60, 28.0 * u, 0.5, [1.0, 1.0, 1.0, a]);
+                Game::label(ui, font, "Esc   Menu", mid, h * 0.65, 20.0 * u, 0.5, [1.0, 1.0, 1.0, 0.7 * a]);
+            }
+            _ => {}
+        }
+    }
+}

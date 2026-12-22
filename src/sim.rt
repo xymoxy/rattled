@@ -1,0 +1,2424 @@
+//! The game itself: the swarm, the hero, the weapons, and everything that flies.
+
+use crate::crew::Crew;
+use crate::debris::Debris;
+use crate::horde::{drift, pace_in_water, Horde, Sight, TEAMS};
+use crate::math::*;
+use crate::objc::SharedBuffer;
+use crate::water::{Basin, Water};
+use crate::world::{Event, World};
+use std::sync::Mutex;
+
+pub const MAX_ENEMIES: usize = 10000;
+pub const MAX_CORPSES: usize = 4200;
+pub const MAX_PARTICLES: usize = 9000;
+pub const MAX_GEMS: usize = 1600;
+pub const WAVES: usize = 8;
+
+/// The ways to play: the usual one, which grows to a million, and four that start with everything.
+pub const MODES: usize = 5;
+pub const CROWD: [usize; MODES] = [1_000_000, 10_000, 100_000, 1_000_000, 10_000_000];
+
+/// The crowd of the usual game and of the game with a million grows to this.
+const MOST: usize = 10_000_000;
+/// In the usual game the first army stands on the hill until this second, and then it comes down.
+const CHARGE: f32 = 10.0;
+/// How many come down.
+const ARMY: f32 = 1400.0;
+/// The great burst gets at most this share of its charge in a second, however many die.
+const CHARGE_RATE: f32 = 0.042;
+
+/// How high the back of a creature is, compared to its scale.
+const BACK: f32 = 0.62;
+/// How near the hero they begin to climb on each other when he flies.
+const PILE: f32 = 7.5;
+/// On the ground they climb over each other when they have not come forward for this many seconds, up to backs of
+/// this height, which makes two to three layers. Farther from the hero than `CLIMBERS` nobody does.
+const PATIENCE: f32 = 0.5;
+const LAYERS: f32 = 1.3;
+const CLIMBERS: f32 = 90.0;
+/// They look for a way around when so many stand in the two cells ahead.
+const QUEUE: i32 = 3;
+
+/// The hero learns to fly at this level, and flies this high, for so many seconds. As many seconds bring the strength back.
+const WINGS: u32 = 4;
+const ALOFT: f32 = 7.2;
+const FLIGHT: f32 = 8.0;
+const REST: f32 = 9.0;
+
+const GRID: usize = 128;
+const CELL: f32 = 1.6;
+const GRAVITY: f32 = 22.0;
+/// Enemies farther from the hero than this come back on the other side.
+const FAR: f32 = 96.0;
+/// When there is a far swarm, they stay behind at this distance, and others from the far swarm take their places.
+const BEHIND: f32 = 88.0;
+/// The far swarm brings in no more titans while so many are near the hero.
+const TITANS: usize = 3;
+
+const CYAN: V3 = V3 { x: 0.20, y: 0.72, z: 1.0 };
+const VIOLET: V3 = V3 { x: 0.42, y: 0.52, z: 1.25 };
+const GOLD: V3 = V3 { x: 1.25, y: 0.80, z: 0.36 };
+const EMBER: V3 = V3 { x: 1.0, y: 0.36, z: 0.07 };
+const ICE: V3 = V3 { x: 0.45, y: 0.75, z: 1.0 };
+
+/// What a hit does besides the damage.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Harm { Plain, Fire, Shock, Wound, Frost }
+
+#[derive(Clone, Copy)]
+pub struct Enemy {
+    pub x: f32, pub y: f32, pub z: f32,
+    pub vx: f32, pub vz: f32,
+    /// The height above the ground, and its speed.
+    pub hop: f32, pub vy: f32,
+    pub hp: f32, pub yaw: f32, pub phase: f32, pub flash: f32, pub scale: f32, pub seed: f32,
+    pub speed: f32, pub radius: f32,
+    pub kind: usize,
+    /// The push of the last hit. It throws the body if the hit kills.
+    kx: f32, ky: f32, kz: f32,
+    timer: f32,
+    /// How far the great wave has turned it over.
+    pub tumble: f32,
+    /// How far it stands upright, because it climbs over the others, and whether it stands on one of them.
+    pub climb: f32, pub on_pile: bool,
+    /// Which way it goes around those ahead of it: -1, 0 or 1. How long it has been held up, and where and when it last thought.
+    side: f32, stuck: f32, old_x: f32, old_z: f32, thought: f32,
+    /// How many seconds it still burns, twitches, bleeds, and is frozen.
+    burning: f32, shocked: f32, bleeding: f32, chilled: f32,
+    /// How it goes: 0 is by the player's hand, 1 by water, fire or the hole, and 2 is out of reach.
+    end: u8,
+}
+
+#[derive(Clone, Copy)]
+pub struct Corpse {
+    pub p: V3, pub v: V3,
+    pub yaw: f32, pub pitch: f32, pub roll: f32,
+    spin: V3,
+    pub scale: f32, pub phase: f32, pub seed: f32, pub kind: usize,
+    pub age: f32, pub life: f32, pub trail: bool,
+    /// What `Enemy::marks` was when it died.
+    pub marks: f32,
+}
+
+impl Enemy {
+    /// Fire, lightning, wounds and frost in one number for the shader: a digit from 0 to 7 for each, in base 8.
+    pub fn marks(&self) -> f32 {
+        // Each one fades in its last half second.
+        let digit = |left: f32| ((left * 2.0).min(1.0) * 7.0 + 0.5).floor();
+        if self.burning + self.shocked + self.bleeding + self.chilled <= 0.0 { return 0.0; }
+        digit(self.burning) + 8.0 * digit(self.shocked) + 64.0 * digit(self.bleeding) + 512.0 * digit(self.chilled)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Particle {
+    pub p: V3, pub v: V3, pub color: V3,
+    pub size: f32, pub grow: f32, pub alpha: f32, pub age: f32, pub life: f32,
+    pub drag: f32, pub fall: f32,
+    /// 0 is a spark, 1 smoke, 2 a glow, and 3 a glow that lies on the ground.
+    pub kind: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Bolt { pub a: V3, pub b: V3, pub color: V3, pub width: f32, pub age: f32, pub life: f32, pub bend: f32, pub seed: u32 }
+
+#[derive(Clone, Copy)]
+pub struct Wave {
+    pub x: f32, pub z: f32, pub r: f32, pub speed: f32, pub max: f32, pub strength: f32,
+    damage: f32, force: f32, harm: Harm, pub on: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Orb { pub p: V3, pub v: V3, pub life: f32 }
+
+/// A light that fades.
+#[derive(Clone, Copy)]
+pub struct Flash { pub p: V3, pub color: V3, pub radius: f32, pub age: f32, pub life: f32 }
+
+#[derive(Clone, Copy)]
+pub struct Gem { pub x: f32, pub y: f32, pub z: f32, pub vy: f32, pub kind: usize, pub value: f32, pub pull: f32 }
+
+/// A strike that is about to land.
+#[derive(Clone, Copy)]
+pub struct Strike { pub x: f32, pub z: f32, pub wait: f32, pub total: f32, pub radius: f32, pub hostile: bool }
+
+/// A thing that stands in the world. `kind` is 0 to 3 for rocks, 4 for standing stones, 5 for bones, and 6 for a skull.
+#[derive(Clone, Copy)]
+pub struct Decor { pub x: f32, pub z: f32, pub scale: f32, pub yaw: f32, pub pitch: f32, pub roll: f32, pub seed: f32, pub kind: usize, pub radius: f32,
+    /// What it can take before it breaks.
+    pub hp: f32,
+}
+
+pub struct Hero {
+    pub x: f32, pub z: f32, pub vx: f32, pub vz: f32, pub yaw: f32,
+    pub hp: f32, pub max_hp: f32, pub hurt: f32, pub bank: f32,
+    pub dash: f32, pub dash_wait: f32, dx: f32, dz: f32,
+    pub charge: f32,
+    /// How much charge the kills can still bring in this second.
+    gather: f32,
+    /// How high it is above the ground, on the water, over a gap or in the air.
+    pub lift: f32,
+    /// The part of it that is water, and the part that is flight, with its speed.
+    afloat: f32, pub fly: f32, fly_v: f32,
+    /// How high the broken ground carries it. It follows the plates softly, so that the hero never drops into a crack.
+    pub plate: f32,
+    /// How much of the flight is left, from 0 to 1, and whether it flies now.
+    pub air: f32, pub flying: bool,
+}
+
+/// What the player asks for in this frame.
+#[derive(Clone, Copy)]
+pub struct Input { pub x: f32, pub z: f32, pub dash: bool, pub burst: bool, pub fly: bool }
+
+/// How often each sound starts in this frame.
+#[derive(Clone, Copy)]
+pub struct Sounds { pub zap: u32, pub boom: u32, pub kill: u32, pub gem: u32, pub hurt: u32, pub level: u32, pub burst: u32, pub dash: u32, pub lance: u32 }
+
+pub const BOLT: usize = 0;
+pub const ORB: usize = 1;
+pub const BLADE: usize = 2;
+pub const LANCE: usize = 3;
+pub const NOVA: usize = 4;
+pub const POWER: usize = 5;
+pub const TEMPO: usize = 6;
+pub const SPEED: usize = 7;
+pub const HEALTH: usize = 8;
+pub const MAGNET: usize = 9;
+pub const SKILLS: usize = 10;
+pub const MAX_LEVEL: usize = 6;
+
+pub struct Sim {
+    pub enemies: Vec<Enemy>, spare: Vec<Enemy>,
+    cells: Vec<u32>, start: Vec<u32>, cell_of: Vec<u32>,
+    pos: Vec<(f32, f32, f32)>,
+    /// The same, with the radius that neighbours feel.
+    near: Vec<(f32, f32, f32)>,
+    ox: f32, oz: f32,
+    pub corpses: Vec<Corpse>, pub particles: Vec<Particle>, pub bolts: Vec<Bolt>, pub waves: [Wave; WAVES],
+    pub orbs: Vec<Orb>, pub flashes: Vec<Flash>, pub gems: Vec<Gem>, pub strikes: Vec<Strike>, pub decor: Vec<Decor>,
+    pub hero: Hero, pub skills: [usize; SKILLS], wait: [f32; 5],
+    pub time: f32, pub kills: u32, pub level: u32, pub xp: f32, pub picks: u32,
+    /// Levels gained a moment ago. It falls by one every five seconds.
+    /// Crystals that have been collected, but are not in the bar yet.
+    pouring: f32,
+    pub blade_angle: f32, pub shake: f32, pub slow: f32, pub white: f32,
+    pub mode: usize, pub full: bool, pub sounds: Sounds,
+    pub world: World, pub water: Water, basin: Option<Basin>,
+    /// The threads of the far swarm, and the one of the water.
+    pub crews: Option<(Crew, Crew)>,
+    pub debris: Debris,
+    pub horde: Option<Horde>,
+    /// Where the far swarm writes what is drawn.
+    pub list: SharedBuffer,
+    pub sight: Sight,
+    /// How much farther away the camera is, because the crowd is larger.
+    pub grown: f32,
+    /// How much wider the picture is than with 10,000 enemies, with the player's zoom.
+    pub view: f32,
+    /// Lightning that lights up everything.
+    pub thunder: f32,
+    /// Places whose stones are broken.
+    broken: Vec<(i32, i32)>,
+    pub near_ms: f32,
+    pub parts_ms: [f32; 4],
+    /// How many are in the far swarm.
+    far_count: usize,
+    pub cam: V3, pub cam_right: V3, pub cam_fwd: V3,
+    at_camera: f32, next_titan: f32, decor_cell: (i32, i32),
+    /// The squares of ground whose loose stones have been laid.
+    strewn: Vec<(i32, i32)>,
+    tick: u32, pub rng: Rng,
+    pub immortal: bool,
+    /// For the check `--crowd`: the hero does not attack.
+    pub unarmed: bool,
+    /// Set when the game is measured, so that the crowd keeps its size.
+    pub steady: bool,
+    /// When the next lone rat comes, before the first army runs.
+    next_scout: f32,
+}
+
+const QUIET: Sounds = Sounds { zap: 0, boom: 0, kill: 0, gem: 0, hurt: 0, level: 0, burst: 0, dash: 0, lance: 0 };
+/// How much farther away the camera is for this many enemies: 1 for 10,000, 1.5 for 100,000, 2.2 for a million, and 3 for ten.
+pub fn growth(n: usize) -> f32 {
+    let t = (n as f32 / 10_000.0).max(1.0).log10();
+    1.0 + 0.44 * t + 0.076 * t * t
+}
+
+/// How many times as many rocks, lances, orbs and bolts there are against `n` enemies as against 10,000:
+/// about 2 for 100,000, 4 for a million, and 9 for ten million.
+pub fn barrage(n: usize) -> f32 { (n as f32 / 10_000.0).max(1.0).powf(0.32) }
+
+const NO_WAVE: Wave = Wave { x: 0.0, z: 0.0, r: 0.0, speed: 0.0, max: 1.0, strength: 0.0, damage: 0.0, force: 0.0, harm: Harm::Plain, on: false };
+
+#[inline(never)]
+fn push_from(near: &[(f32, f32, f32)], x: f32, z: f32, radius: f32) -> (f32, f32) {
+    let (mut px, mut pz) = (0.0f32, 0.0f32);
+    for q in near.iter() {
+        let dx = x - q.0;
+        let dz = z - q.1;
+        let r = radius + q.2;
+        let d2 = dx * dx + dz * dz;
+        if d2 < r * r && d2 > 1e-8 {
+            let d = d2.sqrt();
+            let k = (r - d) / d;
+            px += dx * k;
+            pz += dz * k;
+        }
+    }
+    (px, pz)
+}
+
+impl Sim {
+    /// All modes but the usual one start with all enemies and with trained weapons.
+    #[inline(never)]
+    pub fn new(seed: u64, mode: usize) -> Sim {
+        let full = mode > 0;
+        let grows = mode == 0 || CROWD[mode] == 1_000_000;
+        let now = if full { CROWD[mode] - MAX_ENEMIES } else { 0 };
+        let mut horde = Horde::new(if grows { MOST - MAX_ENEMIES } else { now }, now);
+        let mut rng = Rng::new(seed + 1);
+        if full { horde.grow(now, (0.0, 0.0), true, &mut rng); }
+        let list = SharedBuffer::new(horde.bytes());
+        let far_count = horde.members.len();
+        let mut skills = [0usize; SKILLS];
+        skills[ORB] = 1;
+        skills[BOLT] = 1;
+        if full {
+            skills = [4, 4, 4, 4, 4, 2, 2, 1, 1, 2];
+        }
+        let mut s = Sim {
+            enemies: Vec::with_capacity(MAX_ENEMIES), spare: Vec::with_capacity(MAX_ENEMIES),
+            cells: vec![0; GRID * GRID + 1], start: vec![0; GRID * GRID + 1], cell_of: Vec::with_capacity(MAX_ENEMIES),
+            pos: Vec::with_capacity(MAX_ENEMIES), near: Vec::with_capacity(MAX_ENEMIES), ox: 0.0, oz: 0.0,
+            corpses: Vec::new(), particles: Vec::new(), bolts: Vec::new(), waves: [NO_WAVE; WAVES],
+            orbs: Vec::new(), flashes: Vec::new(), gems: Vec::new(), strikes: Vec::new(), decor: Vec::new(),
+            hero: Hero { x: 0.0, z: 0.0, vx: 0.0, vz: 0.0, yaw: 0.0, hp: 100.0, max_hp: 100.0, hurt: 0.0, bank: 0.0,
+                dash: 0.0, dash_wait: 0.0, dx: 0.0, dz: 1.0, charge: if full { 0.3 } else { 0.0 }, gather: 0.0, lift: 0.0, afloat: 0.0, fly: 0.0, fly_v: 0.0, plate: 0.0, air: 1.0, flying: false },
+            skills, wait: [0.4, 0.2, 0.0, 1.0, 2.0],
+            time: 0.0, kills: 0, level: 1, xp: 0.0, picks: 0, pouring: 0.0,
+            blade_angle: 0.0, shake: 0.0, slow: 0.0, white: 0.0, mode, full, sounds: QUIET,
+            world: World::new(if full { 26.0 } else { 60.0 }, if full { 5.0 } else { CHARGE + 16.0 }), water: Water::new(), basin: Some(Basin::new()), crews: None, debris: Debris::new(), horde: Some(horde), list,
+            sight: Sight { eye: v3(0.0, 20.0, -20.0), fwd: v3(0.0, 0.0, 1.0), right: v3(1.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0), tx: 0.9, ty: 0.55, center: (0.0, 0.0), curve: 0.0, reach: 300.0, models: 120.0 },
+            grown: growth(if full { CROWD[mode] } else { 0 }), view: 1.0, thunder: 0.0, broken: Vec::new(), near_ms: 0.0, parts_ms: [0.0; 4], far_count,
+            cam: v3(0.0, 20.0, -20.0), cam_right: v3(1.0, 0.0, 0.0), cam_fwd: v3(0.0, 0.0, 1.0),
+            at_camera: 0.0, next_titan: if full { 20.0 } else { 60.0 }, decor_cell: (9999, 9999), strewn: Vec::new(), tick: 0, rng: Rng::new(seed),
+            immortal: false, unarmed: false, steady: false, next_scout: 0.6,
+        };
+        if full { s.hero.max_hp = 125.0; s.hero.hp = 125.0; }
+        s.find_decor();
+        for _ in 0..if full { s.wanted() } else { 0 } {
+            // Even over the area, with much of the hero's own space left free.
+            let r = (34.0f32 * 34.0 + s.rng.f() * (84.0 * 84.0 - 34.0 * 34.0)).sqrt();
+            let a = s.rng.range(0.0, TAU);
+            s.spawn_at(a.sin() * r, a.cos() * r, false);
+        }
+        s
+    }
+
+    /// All enemies, near and far.
+    pub fn count(&self) -> usize { self.enemies.len() + self.far_count }
+
+    /// The curve of the closed world. A larger crowd gets a larger world.
+    pub fn curve(&self) -> f32 { self.world.curve / self.grown }
+
+    /// Where the hero floats.
+    pub fn hero_place(&self) -> V3 { v3(self.hero.x, ground(self.hero.x, self.hero.z) + self.hero.lift, self.hero.z) }
+
+    pub fn wanted(&self) -> usize {
+        if self.full { return MAX_ENEMIES; }
+        // From the first army to 10,000 in three minutes.
+        let t = ((self.time - CHARGE - 10.0) / 190.0).clamp(0.0, 1.0);
+        (ARMY * (MAX_ENEMIES as f32 / ARMY).powf(t)) as usize
+    }
+
+    #[inline(never)]
+    fn spawn_at(&mut self, x: f32, z: f32, rise: bool) {
+        if self.enemies.len() >= MAX_ENEMIES { return; }
+        let u = self.rng.f();
+        let minutes = if self.full { 3.0 } else { self.time / 60.0 };
+        let kind = if u < 0.012 + 0.006 * minutes.min(3.0) { 2 } else if u < 0.12 + 0.03 * minutes.min(3.0) { 1 } else { 0 };
+        self.spawn_kind(x, z, kind, rise);
+    }
+
+    /// Clears the world, and places one of each kind for a picture of the models.
+    pub fn exhibit(&mut self) {
+        self.enemies.clear();
+        self.decor.clear();
+        for kind in 0..4 {
+            self.spawn_kind(kind as f32 * 14.0, 0.0, kind, false);
+            let e = &mut self.enemies[kind];
+            e.yaw = 0.0; e.scale = 1.0; e.phase = 0.6; e.seed = 0.5;
+        }
+        for kind in 0..7 {
+            self.decor.push(Decor { x: [0.0f32, 4.0, 8.0, 12.0, 18.0, 90.0, 90.0][kind], z: [-40.0f32, -40.0, -40.0, -40.0, -40.0, -40.0, -12.5][kind],
+                scale: 1.0, yaw: 0.0, pitch: 0.0, roll: 0.0, seed: 0.4, kind, radius: 0.0, hp: 1.0 });
+        }
+        for k in 0..3 { self.gems.push(Gem { x: 30.0 + k as f32, y: 0.45, z: -40.0, vy: 0.0, kind: k, value: 1.0, pull: 0.0 }); }
+    }
+
+    #[inline(never)]
+    fn spawn_kind(&mut self, x: f32, z: f32, kind: usize, rise: bool) {
+        let tough = 1.0 + if self.full { 2.2 + self.time / 200.0 } else { self.time / 190.0 };
+        let r = self.rng.f();
+        let (scale, hp, speed, radius) = if kind == 0 { (0.70 + 0.62 * r * r, 12.0, self.rng.range(3.6, 5.0), 0.62) }
+            else if kind == 1 { (0.80 + 0.40 * r, 9.0, self.rng.range(6.2, 7.6), 0.60) }
+            else if kind == 2 { (1.7 + 0.9 * r, 110.0, self.rng.range(2.7, 3.3), 0.72) }
+            else { (5.6, 2600.0, 3.4, 0.60) };
+        let yaw = self.rng.range(0.0, TAU);
+        let phase = self.rng.range(0.0, TAU);
+        let seed = self.rng.f();
+        self.enemies.push(Enemy {
+            x, y: ground(x, z), z, vx: 0.0, vz: 0.0, hop: if rise { -1.5 * scale } else { 0.0 }, vy: 0.0,
+            hp: hp * tough, yaw, phase, flash: 0.0, scale, seed, speed, radius: radius * scale, kind,
+            kx: 0.0, ky: 0.0, kz: 0.0, timer: 3.0, tumble: 0.0, climb: 0.0, on_pile: false, side: 0.0, stuck: 0.0, old_x: x, old_z: z, thought: 0.0, end: 0, burning: 0.0, shocked: 0.0, bleeding: 0.0, chilled: 0.0,
+        });
+    }
+
+    // ------------------------------------------------------------ the grid
+
+    fn cell(&self, x: f32, z: f32) -> (usize, usize) {
+        let cx = ((x - self.ox) / CELL).clamp(0.0, (GRID - 1) as f32) as usize;
+        let cz = ((z - self.oz) / CELL).clamp(0.0, (GRID - 1) as f32) as usize;
+        (cx, cz)
+    }
+
+    /// Sorts the enemies by cell, so that neighbours are next to each other in memory. The dead leave.
+    #[inline(never)]
+    fn sort(&mut self) {
+        let half = GRID as f32 * CELL * 0.5;
+        self.ox = self.hero.x - half;
+        self.oz = self.hero.z - half;
+        let mut i = 0usize;
+        while i < self.enemies.len() {
+            if self.enemies[i].hp <= 0.0 {
+                let e = self.enemies[i];
+                if e.end < 2 { self.die(&e); }
+                self.enemies.swap_remove(i);
+            } else { i += 1; }
+        }
+        let n = self.enemies.len();
+        for c in self.cells.iter_mut() { *c = 0; }
+        self.cell_of.clear();
+        for i in 0..n {
+            let (cx, cz) = self.cell(self.enemies[i].x, self.enemies[i].z);
+            let c = cz * GRID + cx;
+            self.cell_of.push(c as u32);
+            self.cells[c] += 1;
+        }
+        let mut sum = 0u32;
+        for c in 0..GRID * GRID {
+            self.start[c] = sum;
+            sum += self.cells[c];
+            self.cells[c] = self.start[c];
+        }
+        self.start[GRID * GRID] = sum;
+        self.spare.clear();
+        self.spare.extend_from_slice(&self.enemies);
+        for i in 0..n {
+            let c = self.cell_of[i] as usize;
+            let k = self.cells[c] as usize;
+            self.cells[c] += 1;
+            self.enemies[k] = self.spare[i];
+        }
+        self.pos.clear();
+        self.near.clear();
+        for e in self.enemies.iter() {
+            self.pos.push((e.x, e.z, e.radius));
+            // Whoever climbs or walks over the others does not push those below it.
+            let above = (e.on_pile || e.climb > 0.15) && self.hero.fly <= 1.6;
+            self.near.push((if above { e.x + 1.0e5 } else { e.x }, e.z, e.radius.min(0.8)));
+        }
+    }
+
+    /// The enemies near a point: `first(row)..last(row)` for each row of cells.
+    fn rows(&self, x: f32, z: f32, r: f32) -> (usize, usize, usize, usize) {
+        let (ax, az) = self.cell(x - r, z - r);
+        let (bx, bz) = self.cell(x + r, z + r);
+        (ax, bx, az, bz)
+    }
+
+    #[inline(never)]
+    fn nearest(&self, x: f32, z: f32, reach: f32, skip: &[usize]) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut far = reach * reach;
+        let (ax, bx, az, bz) = self.rows(x, z, reach);
+        for cz in az..bz + 1 {
+            let a = self.start[cz * GRID + ax] as usize;
+            let b = self.start[cz * GRID + bx + 1] as usize;
+            for j in a..b {
+                let (px, pz, _) = self.pos[j];
+                let d = (px - x) * (px - x) + (pz - z) * (pz - z);
+                if d < far && self.enemies[j].hp > 0.0 && !skip.contains(&j) { far = d; best = Some(j); }
+            }
+        }
+        best
+    }
+
+    #[inline(never)]
+    fn hit(&mut self, i: usize, damage: f32, kx: f32, ky: f32, kz: f32, harm: Harm) {
+        let e = &mut self.enemies[i];
+        if e.hp <= 0.0 { return; }
+        e.hp -= damage;
+        e.flash = 1.0;
+        e.kx = kx; e.ky = ky; e.kz = kz;
+        match harm {
+            Harm::Plain => {}
+            Harm::Fire => { e.burning = 2.6 + 1.6 * e.seed; e.chilled = 0.0; }
+            Harm::Shock => { e.shocked = 0.7 + 0.7 * e.seed; }
+            Harm::Wound => { e.bleeding = 4.0; }
+            // What was frozen before breaks to pieces. The hit that freezes it does not count as that.
+            Harm::Frost => if e.hp > 0.0 { e.chilled = 2.2 + 1.2 * e.seed; e.burning = 0.0; },
+        }
+        if e.hp > 0.0 {
+            let soft = if e.kind == 3 { 0.0 } else if e.kind == 2 { 0.25 } else { 0.8 };
+            e.vx += kx * soft;
+            e.vz += kz * soft;
+            if ky * soft > 4.0 { e.vy = ky * soft * 0.7; e.hop = e.hop.max(0.01); }
+        }
+    }
+
+    /// Hurts and throws everything within `r`.
+    #[inline(never)]
+    fn blast(&mut self, x: f32, z: f32, r: f32, damage: f32, force: f32, harm: Harm) {
+        let (ax, bx, az, bz) = self.rows(x, z, r + 1.5);
+        for cz in az..bz + 1 {
+            let a = self.start[cz * GRID + ax] as usize;
+            let b = self.start[cz * GRID + bx + 1] as usize;
+            for j in a..b {
+                let (px, pz, pr) = self.pos[j];
+                let (dx, dz) = (px - x, pz - z);
+                let d = (dx * dx + dz * dz).sqrt();
+                if d < r + pr * 0.6 {
+                    let k = 1.0 - 0.55 * (d / (r + pr));
+                    let f = force * k / (d + 0.4);
+                    let up = force * k * self.rng.range(0.55, 1.15);
+                    self.hit(j, damage * k, dx * f, up, dz * f, harm);
+                }
+            }
+        }
+        let y = ground(x, z);
+        self.debris.blast(x, y, z, r * 1.5 + 1.0, force * 1.1);
+        self.water.splash(x, z, r, force * 0.5);
+        self.wreck(x, z, r, damage, force);
+    }
+
+    /// Hurts the stones within `r`. What breaks becomes a heap of loose pieces, which fly.
+    #[inline(never)]
+    fn wreck(&mut self, x: f32, z: f32, r: f32, damage: f32, force: f32) {
+        let mut k = 0usize;
+        while k < self.decor.len() {
+            let d = &mut self.decor[k];
+            let (dx, dz) = (d.x - x, d.z - z);
+            // Ribs are long, so that a hit anywhere near them counts.
+            let far = r + if d.kind == 5 { 9.0 * d.scale } else { d.radius };
+            if dx * dx + dz * dz > far * far { k += 1; continue; }
+            d.hp -= damage;
+            if d.hp > 0.0 { k += 1; continue; }
+            let d = self.decor.swap_remove(k);
+            self.shatter(&d, x, z, r, force);
+        }
+    }
+
+    /// The front of a wave hurts the stones that it passes, and throws loose ones.
+    fn wreck_ring(&mut self, x: f32, z: f32, from: f32, to: f32, damage: f32, force: f32) {
+        for c in self.debris.chunks.iter_mut() {
+            let (dx, dz) = (c.p.x - x, c.p.z - z);
+            let q = dx * dx + dz * dz;
+            if q < to * to && q >= from * from {
+                let k = force * 0.7 / ((0.7 + c.scale) * (q.sqrt() + 0.1));
+                c.v = c.v.add(v3(dx * k, force * 0.45 / (0.7 + c.scale), dz * k));
+                c.wake();
+            }
+        }
+        let mut k = 0usize;
+        while k < self.decor.len() {
+            let d = &mut self.decor[k];
+            let (dx, dz) = (d.x - x, d.z - z);
+            let q = dx * dx + dz * dz;
+            if q < to * to && q >= from * from { d.hp -= damage * 0.6; }
+            if d.hp > 0.0 { k += 1; continue; }
+            let d = self.decor.swap_remove(k);
+            self.shatter(&d, x, z, 6.0, force * 0.8);
+        }
+    }
+
+    #[inline(never)]
+    fn shatter(&mut self, d: &Decor, x: f32, z: f32, r: f32, force: f32) {
+        self.broken.push(((d.x * 4.0) as i32, (d.z * 4.0) as i32));
+        if self.broken.len() > 3000 { self.broken.remove(0); }
+        let y = ground(d.x, d.z);
+        let what = if d.kind == 4 { -1.0 } else if d.kind >= 5 { 1.0 } else { 0.0 };
+        let mut pieces: Vec<(V3, f32, bool)> = Vec::new();
+        if d.kind < 4 {
+            let n = (3.0 + 5.0 * d.scale.min(2.6)) as usize;
+            for _ in 0..n {
+                let q = self.rng.dir().mul(0.55 * d.scale);
+                pieces.push((v3(q.x, q.y.abs() + 0.2, q.z), d.scale * self.rng.range(0.16, 0.42), false));
+            }
+        } else if d.kind == 4 {
+            // A standing stone breaks from the bottom to the top.
+            for k in 0..16 {
+                let up = (k as f32 + 0.5) / 16.0 * 4.0 * d.scale;
+                let q = self.rng.dir().mul(0.35 * d.scale);
+                pieces.push((v3(q.x, up, q.z), d.scale * self.rng.range(0.24, 0.52), k % 5 == 2));
+            }
+        } else if d.kind == 5 {
+            let (s, c) = (d.yaw.sin(), d.yaw.cos());
+            for k in 0..46 {
+                let along = (k as f32 / 45.0 - 0.5) * 34.0 * d.scale;
+                let side = if k % 3 == 0 { 0.0 } else if k % 3 == 1 { 1.0f32 } else { -1.0 };
+                let (across, up) = (side * self.rng.range(2.0, 7.0) * d.scale, if side == 0.0 { 9.0 } else { self.rng.range(2.0, 8.5) } * d.scale);
+                pieces.push((v3(along * s + across * c, up, along * c - across * s), d.scale * self.rng.range(0.55, 1.05), k % 3 != 0));
+            }
+        } else {
+            for _ in 0..16 {
+                let q = self.rng.dir().mul(2.0 * d.scale);
+                pieces.push((v3(q.x, q.y.abs() + 0.4, q.z), d.scale * self.rng.range(0.4, 0.95), false));
+            }
+        }
+        for (q, size, long) in pieces.iter() {
+            let p = v3(d.x + q.x, y + q.y, d.z + q.z);
+            let away = v3(p.x - x, (p.y - y) * 0.6 + 0.5, p.z - z);
+            let l = away.len() + 0.5;
+            let k = force * (1.15 - 0.6 * (l / (l + r))) * self.rng.range(0.5, 1.1) / (0.8 + 0.6 * size);
+            let j = self.rng.dir().mul(2.0);
+            self.debris.add(p, away.mul(k / l).add(j), *size, *long, what, 0.0, &mut self.rng);
+        }
+        let big = if d.kind >= 4 { 2.4 } else { 0.8 } * d.scale;
+        for _ in 0..(5.0 + big * 4.0) as usize {
+            let q = self.rng.dir();
+            let up = self.rng.range(0.2, 1.0 + big);
+            self.smoke(v3(d.x + q.x * big * 0.6, y + up, d.z + q.z * big * 0.6), v3(q.x * 2.5, 1.0 + q.y.abs(), q.z * 2.5), v3(0.15, 0.115, 0.10), 0.5 * big.min(3.0), 1.4, 0.42, 1.7);
+        }
+        self.sounds.boom += 1;
+    }
+
+    // ------------------------------------------------------------ things that fly
+
+    fn spark(&mut self, p: V3, v: V3, color: V3, size: f32, life: f32) {
+        if self.particles.len() < MAX_PARTICLES {
+            self.particles.push(Particle { p, v, color, size, grow: -0.6, alpha: 1.0, age: 0.0, life, drag: 1.2, fall: 14.0, kind: 0 });
+        }
+    }
+    fn smoke(&mut self, p: V3, v: V3, color: V3, size: f32, grow: f32, alpha: f32, life: f32) {
+        if self.particles.len() < MAX_PARTICLES {
+            self.particles.push(Particle { p, v, color, size, grow, alpha, age: 0.0, life, drag: 2.2, fall: -1.2, kind: 1 });
+        }
+    }
+    fn glow(&mut self, p: V3, color: V3, size: f32, grow: f32, alpha: f32, life: f32, flat: bool) {
+        if self.particles.len() < MAX_PARTICLES {
+            self.particles.push(Particle { p, v: v3(0.0, 0.0, 0.0), color, size, grow, alpha, age: 0.0, life, drag: 0.0, fall: 0.0, kind: if flat { 3 } else { 2 } });
+        }
+    }
+    fn light(&mut self, p: V3, color: V3, radius: f32, life: f32) {
+        if self.flashes.len() < 120 { self.flashes.push(Flash { p, color, radius, age: 0.0, life }); }
+    }
+    #[inline(never)]
+    fn wave(&mut self, x: f32, z: f32, speed: f32, max: f32, strength: f32, damage: f32, force: f32, harm: Harm) {
+        // A free place, or else the weakest wave that does no damage.
+        let mut k = WAVES;
+        for i in 0..WAVES { if !self.waves[i].on { k = i; break; } }
+        if k == WAVES {
+            if damage <= 0.0 { return; }
+            for i in 0..WAVES { if self.waves[i].damage <= 0.0 { k = i; break; } }
+            if k == WAVES { return; }
+        }
+        self.waves[k] = Wave { x, z, r: 0.3, speed, max, strength, damage, force, harm, on: true };
+    }
+
+    /// The picture of an explosion. `size` is its radius.
+    #[inline(never)]
+    fn boom(&mut self, p: V3, size: f32, color: V3) {
+        // When hundreds of rocks land, each one gets fewer sparks, so that all of them get some.
+        let share = if self.particles.len() > MAX_PARTICLES / 2 { 0.35 } else { 1.0 };
+        let n = ((10.0 + size * 7.0).min(110.0) * share) as usize;
+        for _ in 0..n {
+            let mut d = self.rng.dir();
+            d.y = d.y.abs() + 0.15;
+            let v = d.mul(self.rng.range(5.0, 11.0 + size * 3.4));
+            let life = self.rng.range(0.35, 1.0);
+            let s = self.rng.range(0.022, 0.055);
+            let hot = if self.rng.f() < 0.45 { EMBER.mul(1.7) } else { color.mul(1.5) };
+            self.spark(p, v, hot, s, life);
+        }
+        for _ in 0..(3.0 + size * 1.3) as usize {
+            let d = self.rng.dir();
+            let q = p.add(v3(d.x * size * 0.45, d.y.abs() * size * 0.25, d.z * size * 0.45));
+            let v = v3(d.x * size * 1.5, 1.0 + d.y.abs() * size * 0.9, d.z * size * 1.5);
+            let life = self.rng.range(0.9, 1.9);
+            let s = size * self.rng.range(0.26, 0.42);
+            self.smoke(q, v, v3(0.11, 0.075, 0.07), s, size * 0.42, 0.42, life);
+        }
+        self.glow(p, color, size * 0.95, size * 2.2, 2.0, 0.22, false);
+        self.glow(p, v3(1.0, 0.95, 0.9), size * 0.42, 0.0, 2.6, 0.10, false);
+        self.glow(p, EMBER, size * 1.25, 0.0, 0.85, 1.6, true);
+        self.light(p.add(v3(0.0, 1.2, 0.0)), color.mul(26.0 + size * 6.0), size * 3.2, 0.38);
+    }
+
+    #[inline(never)]
+    fn die(&mut self, e: &Enemy) {
+        self.kills += 1;
+        self.sounds.kill += 1;
+        let p = v3(e.x, e.y + e.hop.max(0.0), e.z);
+        let mid = p.add(v3(0.0, 0.5 * e.scale, 0.0));
+        let gain = 0.0011f32 * [1.0, 1.0, 6.0, 60.0][e.kind];
+        let share = if e.end == 1 { 0.15 } else { 1.0 };
+        let gain: f32 = (share * gain * if self.full { 0.22 } else { 0.8 }).min(self.hero.gather);
+        self.hero.gather -= gain;
+        self.hero.charge = (self.hero.charge + gain).min(1.0);
+
+        // The body flies. Now and then one of them comes past the camera.
+        let mut v = v3(e.kx + e.vx * 0.3, e.ky, e.kz + e.vz * 0.3);
+        let j = self.rng.dir().mul(2.2);
+        v = v.add(v3(j.x, j.y.abs(), j.z));
+        let power = v.len();
+        let mut life = self.rng.range(1.5, 2.5);
+        let mut trail = self.rng.f() < 0.10;
+        if self.at_camera <= 0.0 && e.kind < 2 && e.ky > 8.0 && self.grown < 1.6 && self.rng.f() < 0.06 {
+            let ahead = self.cam_fwd.dot(p.sub(self.cam));
+            if ahead > 9.0 && ahead < 34.0 {
+                let side = if self.rng.f() < 0.5 { -1.0f32 } else { 1.0 };
+                let across = side * self.rng.range(1.9, 3.1);
+                let lift = self.rng.range(-0.9, 0.7);
+                let to = self.cam.add(self.cam_right.mul(across)).add(v3(self.hero.vx * 0.6, lift, self.hero.vz * 0.6));
+                let t = self.rng.range(0.95, 1.25);
+                v = to.sub(p).mul(1.0 / t);
+                v.y += 0.5 * GRAVITY * t;
+                life = t + 1.0;
+                trail = true;
+                self.at_camera = self.rng.range(1.6, 3.4);
+            }
+        }
+        let breaks = e.chilled > 0.0 && e.kind < 2;
+        if breaks {
+            // Frozen ones break into splinters of ice.
+            let n = if self.particles.len() < 5000 { 14 } else { 4 };
+            for _ in 0..n {
+                let d = self.rng.dir();
+                let l = self.rng.range(0.5, 1.0);
+                self.spark(mid.add(d.mul(0.3 * e.scale)), v.mul(0.4).add(v3(d.x * 5.0, 2.0 + d.y * 4.0, d.z * 5.0)), ICE.mul(0.8), 0.07 * e.scale.sqrt(), l);
+            }
+            self.smoke(mid, v.mul(0.15), v3(0.30, 0.40, 0.48), 0.5 * e.scale, 1.2, 0.35, 0.8);
+        }
+        if e.burning > 0.0 && self.rng.f() < 0.35 { trail = true; }
+        if !breaks && self.corpses.len() < MAX_CORPSES {
+            let turn = 2.0 + power * 0.45;
+            let spin = self.rng.dir().mul(turn);
+            self.corpses.push(Corpse { p, v, yaw: e.yaw, pitch: 0.0, roll: 0.0, spin, scale: e.scale, phase: e.phase, seed: e.seed, kind: e.kind, age: 0.0, life, trail, marks: e.marks() });
+        }
+        let sparks = if e.kind == 3 { 90 } else if e.kind == 2 { 16 } else if self.particles.len() < 5000 { 4 } else { 1 };
+        for _ in 0..sparks {
+            let d = self.rng.dir();
+            let w = v.mul(0.5).add(d.mul(self.rng.range(2.0, 6.0) * e.scale.sqrt()));
+            let l = self.rng.range(0.3, 0.8);
+            self.spark(mid, w, EMBER.mul(1.6), 0.03 * e.scale.sqrt(), l);
+        }
+        if e.kind >= 2 {
+            self.boom(mid, e.scale * 1.1, EMBER.mul(1.3));
+            self.shake = self.shake.max(0.25 * e.scale / 2.0);
+            self.sounds.boom += 1;
+        }
+        if e.kind == 3 {
+            self.wave(e.x, e.z, 26.0, 24.0, 1.0, 120.0, 20.0, Harm::Fire);
+            self.white = 0.7;
+            self.slow = 0.7;
+            for k in 0..8 {
+                let a = k as f32 / 8.0 * TAU;
+                self.gem(e.x + a.sin() * 2.0, e.z + a.cos() * 2.0, 0, 25.0);
+            }
+            self.gem(e.x, e.z, 2, 60.0);
+        } else if e.kind == 2 {
+            let heal = self.rng.f() < 0.35;
+            self.gem(e.x, e.z, if heal { 1 } else { 0 }, 9.0);
+        } else {
+            // When there are many crystals, fewer and richer ones fall.
+            let odds = if self.gems.len() < 500 { 0.75 } else { 0.12 };
+            // What water, fire and the hole take leaves almost nothing.
+            if self.rng.f() < if e.end == 1 { odds * 0.06 } else { odds } { self.gem(e.x, e.z, 0, 0.9 / odds); }
+        }
+    }
+
+    #[inline(never)]
+    fn gem(&mut self, x: f32, z: f32, kind: usize, value: f32) {
+        if self.gems.len() >= MAX_GEMS {
+            let k = self.rng.below(self.gems.len());
+            self.gems[k].value += value;
+            return;
+        }
+        let up = self.rng.range(3.0, 7.0);
+        self.gems.push(Gem { x, y: 0.5, z, vy: up, kind, value, pull: 0.0 });
+    }
+
+    // ------------------------------------------------------------ the world
+
+    /// The rocks, stones and ribs around the hero. The same place always has the same ones.
+    #[inline(never)]
+    fn find_decor(&mut self) {
+        let size = 17.0f32;
+        let c = ((self.hero.x / size).floor() as i32, (self.hero.z / size).floor() as i32);
+        if c.0 == self.decor_cell.0 && c.1 == self.decor_cell.1 { return; }
+        self.decor_cell = c;
+        self.decor.clear();
+        let reach = 9 + (4.0 * (self.view - 1.0)) as i32;
+        for gz in c.1 - reach..c.1 + reach + 1 {
+            for gx in c.0 - reach..c.0 + reach + 1 {
+                let h = |salt: u32| unit(hash2(gx, gz, salt));
+                let x = (gx as f32 + 0.15 + 0.7 * h(1)) * size;
+                let z = (gz as f32 + 0.15 + 0.7 * h(2)) * size;
+                if x * x + z * z < 100.0 { continue; }
+                // Nothing stands between the hero and the hill at the start.
+                if x.abs() < 24.0 && z > 0.0 && z < 80.0 { continue; }
+                let u = h(3);
+                if u < 0.30 {
+                    let scale = 0.8 + 2.6 * h(4) * h(4);
+                    self.decor.push(Decor { x, z, scale, yaw: h(5) * TAU, pitch: 0.0, roll: 0.0, seed: h(6), kind: (h(7) * 3.99) as usize, radius: scale * 0.95, hp: 70.0 * scale });
+                } else if u < 0.36 {
+                    // A half circle of standing stones.
+                    for k in 0..5u32 {
+                        let a = h(5) * TAU + (k as f32 - 2.0) * 0.62;
+                        let s = 0.75 + 0.55 * h(60 + k);
+                        self.decor.push(Decor { x: x + a.sin() * 7.0, z: z + a.cos() * 7.0, scale: s, yaw: a, pitch: 0.16 * (h(70 + k) - 0.5), roll: 0.22 * (h(80 + k) - 0.5), seed: h(90 + k), kind: 4, radius: s * 0.95, hp: 170.0 * s });
+                    }
+                }
+            }
+        }
+        self.strew(c, size);
+        // Ribs are rare and huge.
+        let size = 92.0f32;
+        let (hx, hz) = ((self.hero.x / size).floor() as i32, (self.hero.z / size).floor() as i32);
+        for gz in hz - 2..hz + 3 {
+            for gx in hx - 2..hx + 3 {
+                let h = |salt: u32| unit(hash2(gx, gz, salt + 500));
+                if h(1) > 0.62 { continue; }
+                let x = (gx as f32 + 0.2 + 0.6 * h(2)) * size;
+                let z = (gz as f32 + 0.2 + 0.6 * h(3)) * size;
+                if x * x + z * z < 900.0 || (x.abs() < 100.0 && z > -20.0 && z < 135.0) { continue; }
+                let scale = 0.85 + 0.5 * h(5);
+                self.decor.push(Decor { x, z, scale, yaw: h(4) * TAU, pitch: 0.05, roll: 0.10 * (h(6) - 0.5), seed: h(7), kind: 5, radius: 0.0, hp: 700.0 });
+                // The skull lies where the neck ends.
+                let (yaw, far) = (h(4) * TAU, 27.5 * scale);
+                self.decor.push(Decor { x: x + yaw.sin() * far, z: z + yaw.cos() * far, scale, yaw: yaw + 0.5 * (h(8) - 0.5), pitch: 0.0, roll: 0.16 * (h(9) - 0.5), seed: h(7), kind: 6, radius: 2.4 * scale, hp: 600.0 });
+            }
+        }
+        if self.broken.len() > 0 {
+            let broken = std::mem::take(&mut self.broken);
+            self.decor.retain(|d| { let at = ((d.x * 4.0) as i32, (d.z * 4.0) as i32); !broken.iter().any(|b| b.0 == at.0 && b.1 == at.1) });
+            self.broken = broken;
+        }
+    }
+
+    // ------------------------------------------------------------ one frame
+
+    #[inline(never)]
+    pub fn step(&mut self, dt: f32, input: &Input) {
+        self.sounds = QUIET;
+        self.tick += 1;
+        self.time += dt;
+        self.at_camera -= dt;
+        if !self.full && self.time >= CHARGE && self.time - dt < CHARGE {
+            self.shake = self.shake.max(0.6);
+            self.sounds.boom += 3;
+        }
+        self.find_decor();
+        self.sort();
+        self.spawn();
+        self.move_world(dt);
+        // The far swarm moves on the other cores, while this one moves everything near the hero.
+        if let Some(mut horde) = self.horde.take() {
+            self.grow(&mut horde, dt);
+            let room = if horde.goal > 0 { self.wanted().saturating_sub(self.enemies.len()).min(700) } else { 0 };
+            let giants = self.enemies.iter().filter(|e| e.kind == 3).count() < TITANS;
+            let (field, sight, out) = (self.world.field, self.sight, self.list.address);
+            let mut basin = match self.basin.take() { Some(b) => b, None => Basin::new() };
+            let mut rocks: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for d in self.decor.iter() { if d.radius > 0.5 { rocks.push((d.x, d.z, d.radius * 0.9, if d.kind == 4 { 4.0 } else { 1.1 } * d.scale)); } }
+            let splashes = self.water.take_splashes();
+            // The water has a thread of its own. What it does now is seen in the next frame.
+            let (teams, sailor) = match self.crews.take() { Some(c) => c, None => (Crew::new(TEAMS), Crew::new(1)) };
+            let held = Mutex::new(&mut basin);
+            sailor.run(&|_| if let Ok(mut b) = held.lock() { b.step(dt, &field, &rocks, &splashes); },
+                &mut || horde.step(&teams, dt, &field, &sight, 80.0, room, giants, out, 0, &mut || self.step_near(dt, input)));
+            self.crews = Some((teams, sailor));
+            self.water.show(&mut basin);
+            self.basin = Some(basin);
+            for m in horde.arrived.iter() {
+                if self.enemies.len() >= MAX_ENEMIES { break; }
+                self.spawn_kind(m.x, m.z, (m.bits & 3) as usize, false);
+                if let Some(e) = self.enemies.last_mut() { e.vx = m.vx; e.vz = m.vz; e.hop = m.hop; 
+                    // It looks where the picture of the far swarm has shown it looking. `facing` in the shaders has the same formula.
+                    let (dx, dz) = (self.hero.x - m.x, self.hero.z - m.z);
+                    let d = (dx * dx + dz * dz).sqrt() + 0.01;
+                    e.yaw = (m.vx + 0.9 * dx / d).atan2(m.vz + 0.9 * dz / d);
+                    // It keeps its fur.
+                    e.seed = ((m.bits >> 2) & 127) as f32 / 127.0;
+                    // The far swarm is always on its way over the gaps, so whoever arrives above one is in the middle of a leap.
+                    if foothold(m.x, m.z).1 { e.hop += 1.0; leap(e, self.hero.x, self.hero.z); }
+                }
+            }
+            self.kills += horde.dead as u32;
+            self.horde = Some(horde);
+        }
+    }
+
+    /// In the usual game the far swarm comes after the first minute, has a million in the fourth, and ten million in the eighth.
+    fn grow(&mut self, horde: &mut Horde, dt: f32) {
+        if horde.members.len() < horde.goal && !self.steady {
+            let million = 990_000.0f32;
+            // The time at which there are a million, and how long the way to ten million takes.
+            let (start, slow) = if self.full { (0.0, 240.0) } else { (230.0, 240.0) };
+            let want = if self.time < start { if self.time < 80.0 { 0.0 } else { 3000.0 * (million / 3000.0).powf((self.time - 80.0) / (start - 80.0)) } }
+                else { million * (horde.goal as f32 / million).powf(((self.time - start) / slow).min(1.0)) } as usize;
+            // Not too many in one frame, so that no frame takes long.
+            let more = want.saturating_sub(horde.members.len()).min(6000);
+            if more > 0 { horde.grow(more, (self.hero.x, self.hero.z), false, &mut self.rng); }
+        }
+        let to = growth(self.enemies.len() + horde.members.len());
+        self.far_count = horde.members.len();
+        self.grown += (to - self.grown) * (1.0 - (-dt * 0.5).exp());
+    }
+
+    #[inline(never)]
+    fn step_near(&mut self, dt: f32, input: &Input) {
+        let start = std::time::Instant::now();
+        self.move_hero(dt, input);
+        let clock = std::time::Instant::now();
+        self.move_enemies(dt);
+        self.parts_ms[1] += (clock.elapsed().as_secs_f32() * 1000.0 - self.parts_ms[1]) * 0.05;
+        if !self.unarmed { self.weapons(dt); }
+        self.move_waves(dt);
+        self.move_strikes(dt);
+        let clock = std::time::Instant::now();
+        self.move_corpses(dt);
+        self.parts_ms[2] += (clock.elapsed().as_secs_f32() * 1000.0 - self.parts_ms[2]) * 0.05;
+        self.move_particles(dt);
+        self.move_gems(dt);
+        self.move_stones(dt);
+        self.near_ms += (start.elapsed().as_secs_f32() * 1000.0 - self.near_ms) * 0.05;
+    }
+
+    // ------------------------------------------------------------ the disasters
+
+    #[inline(never)]
+    fn move_world(&mut self, dt: f32) {
+        let ahead = self.cam_fwd.x.atan2(self.cam_fwd.z);
+        let (hx, hz) = (self.hero.x, self.hero.z);
+        self.world.size = self.grown;
+        self.world.many = barrage(self.count());
+        let (way, k) = (self.world.way, 1.0 - (-dt * 3.0).exp());
+        self.world.way = (way.0 + (self.hero.vx * 1.4 - way.0) * k, way.1 + (self.hero.vz * 1.4 - way.1) * k);
+        self.world.step(dt, (hx, hz), ahead, &mut self.rng);
+        self.thunder *= (-dt * 7.0).exp();
+        let events = std::mem::take(&mut self.world.events);
+        for e in events.iter() {
+            match *e {
+                Event::Stage(_) => {
+                    self.shake = self.shake.max(0.75);
+                    self.sounds.boom += 2;
+                    self.sounds.level += 1;
+                    self.world.pulse(hx, hz, 150.0 * self.grown, 1.8);
+                }
+                Event::Surge(way) => self.call_wave(way),
+                Event::Quake => { self.shake = 1.0; self.sounds.boom += 3; }
+                Event::Landing(x, z, size) => self.land(x, z, size),
+                Event::Lightning(x, z) => {
+                    let p = v3(x, ground(x, z).max(self.world.sea), z);
+                    let lean = v3(self.rng.range(-18.0, 18.0), 105.0, self.rng.range(-18.0, 18.0));
+                    let wide = 0.9 + 0.006 * v3(x - hx, 0.0, z - hz).len();
+                    for k in 0..2 { self.bolt(p.add(lean), p, VIOLET.mul(1.8 - 0.5 * k as f32), wide * (1.0 - 0.45 * k as f32), 0.32, 9.0); }
+                    self.light(p.add(v3(0.0, 4.0, 0.0)), VIOLET.mul(150.0), 34.0, 0.30);
+                    self.thunder = 1.0;
+                    self.blast(x, z, 5.0, 160.0, 17.0, Harm::Shock);
+                    self.world.pulse(x, z, 13.0, 0.5);
+                    self.boom(p, 2.4, VIOLET);
+                    self.sounds.zap += 2;
+                    self.sounds.boom += 1;
+                }
+                Event::Fall(x, z) => {
+                    self.shake = self.shake.max(0.22);
+                    self.sounds.boom += 1;
+                    for _ in 0..26 {
+                        let d = self.rng.dir();
+                        let r = self.rng.range(3.0, 11.0);
+                        let p = v3(x + d.x * r, 0.0, z + d.z * r);
+                        self.smoke(v3(p.x, ground(p.x, p.z) + 0.4, p.z), v3(d.x * 2.0, 2.2, d.z * 2.0), v3(0.15, 0.12, 0.11), 1.1, 1.7, 0.42, 2.4);
+                    }
+                }
+            }
+        }
+        // Rocks in the sky leave smoke and sparks.
+        for k in 0..self.world.meteors.len() {
+            let m = self.world.meteors[k];
+            let d = self.rng.dir();
+            let size = m.size;
+            // There is only so much smoke to share out.
+            if self.rng.f() * self.world.meteors.len() as f32 > 24.0 { continue; }
+            self.smoke(m.p.add(d.mul(size * 0.5)), m.v.mul(0.04).add(d), v3(0.10, 0.065, 0.055), size * 0.55, size * 0.7, 0.40, 1.5);
+            for _ in 0..2 {
+                let d = self.rng.dir();
+                self.spark(m.p.add(d.mul(size * 0.6)), m.v.mul(0.18).add(d.mul(5.0)), EMBER.mul(1.7), 0.05 * size.sqrt(), 0.8);
+            }
+        }
+        if self.world.broken > 0.3 || self.world.field.hole.2 > 0.05 { self.take_stones(dt); }
+    }
+
+    /// Stones over a gap fall into it, and the hole pulls the others out of the ground.
+    #[inline(never)]
+    fn take_stones(&mut self, dt: f32) {
+        let hole = self.world.field.hole;
+        let mut k = 0usize;
+        while k < self.decor.len() {
+            let d = self.decor[k];
+            let mut goes = self.world.broken > 0.3 && gap(d.x, d.z);
+            if hole.2 > 0.05 && !goes {
+                let q = ((d.x - hole.0) * (d.x - hole.0) + (d.z - hole.1) * (d.z - hole.1)).sqrt();
+                goes = q < 125.0 && self.rng.f() < dt * hole.2 * (0.10 + 1.6 * (1.0 - q / 125.0));
+            }
+            if goes {
+                self.decor.swap_remove(k);
+                self.shatter(&d, d.x, d.z, 2.0, 3.5);
+            } else { k += 1; }
+        }
+    }
+
+    /// The ground in front of the hero bursts open, and the great wave rises out of it.
+    #[inline(never)]
+    fn call_wave(&mut self, way: f32) {
+        let (x, z) = (self.hero.x, self.hero.z);
+        self.shake = self.shake.max(0.3);
+        self.sounds.boom += 2;
+        self.wave(x, z, 40.0, 60.0, 1.0, 0.0, 0.0, Harm::Plain);
+        self.light(v3(x, ground(x, z) + 3.0, z), CYAN.mul(140.0), 30.0, 0.8);
+        for _ in 0..90 {
+            let a = way + self.rng.range(-1.1, 1.1);
+            let far = self.rng.range(5.0, 15.0);
+            let p = v3(x + a.sin() * far, 0.0, z + a.cos() * far);
+            let v = v3(a.sin() * 9.0, self.rng.range(8.0, 22.0), a.cos() * 9.0);
+            let size = self.rng.range(0.5, 1.2);
+            self.smoke(v3(p.x, ground(p.x, p.z) + 0.3, p.z), v, v3(0.42, 0.52, 0.56), size, size * 2.0, 0.28, 1.2);
+            let off = self.rng.dir().mul(4.0);
+            self.spark(v3(p.x, ground(p.x, p.z) + 0.5, p.z), v.add(off), v3(0.40, 0.52, 0.60), 0.06, 1.2);
+        }
+    }
+
+    /// A rock from the sky hits the ground.
+    #[inline(never)]
+    fn land(&mut self, x: f32, z: f32, size: f32) {
+        let y = ground(x, z);
+        let p = v3(x, y + 0.5, z);
+        let (dx, dz) = (x - self.hero.x, z - self.hero.z);
+        let far = (dx * dx + dz * dz).sqrt();
+        self.blast(x, z, size * 3.4, 170.0 * size, 15.0 + 3.0 * size, Harm::Fire);
+        self.fling(x, z, size * 6.0, 10.0 + 2.5 * size);
+        if far < size * 2.6 && self.hero.dash <= 0.0 { self.hurt(20.0, true); }
+        self.boom(p, size * 2.3, EMBER.mul(1.5));
+        self.light(p.add(v3(0.0, size, 0.0)), EMBER.mul(120.0 + 30.0 * size), size * 9.0, 0.7);
+        self.wave(x, z, 34.0, size * 7.0, 0.8, 0.0, 0.0, Harm::Plain);
+        self.world.pulse(x, z, size * 10.0, 1.1);
+        // It breaks into hot pieces.
+        for _ in 0..(4.0 + size * 2.2) as usize {
+            let d = self.rng.dir();
+            let v = v3(d.x, d.y.abs() + 0.45, d.z).mul(self.rng.range(7.0, 15.0 + 2.0 * size));
+            let s = size * self.rng.range(0.10, 0.30);
+            let hot = self.rng.range(0.6, 1.0);
+            self.debris.add(p.add(d.mul(size * 0.5)).add(v3(0.0, size * 0.5, 0.0)), v, s, false, 0.0, hot, &mut self.rng);
+        }
+        self.shake = self.shake.max((0.20 + 0.11 * size) * (1.0 - far / 260.0).max(0.10));
+        self.sounds.boom += 1;
+    }
+
+    /// Loose stones hit what is in their way. Then they and the water move.
+    /// Lays loose stones on the ground around the hero. From then on they obey the same physics as the pieces of rocks.
+    #[inline(never)]
+    fn strew(&mut self, c: (i32, i32), size: f32) {
+        let reach = 3;
+        self.debris.leave(self.hero.x, self.hero.z, (reach as f32 + 2.0) * size);
+        self.strewn.retain(|s| (s.0 - c.0).abs() <= reach + 1 && (s.1 - c.1).abs() <= reach + 1);
+        for gz in c.1 - reach..c.1 + reach + 1 {
+            for gx in c.0 - reach..c.0 + reach + 1 {
+                if self.strewn.iter().any(|s| s.0 == gx && s.1 == gz) { continue; }
+                self.strewn.push((gx, gz));
+                let h = |salt: u32| unit(hash2(gx, gz, salt));
+                // Small ones lie around the large rocks, and a few anywhere.
+                let (rock, scale) = (h(3) < 0.30, 0.8 + 2.6 * h(4) * h(4));
+                let n = if rock { 7 } else { 3 };
+                for k in 0..n {
+                    let (x, z, s) = if rock {
+                        let (a, d) = (h(20 + k) * TAU, scale * (1.2 + 1.5 * h(40 + k)));
+                        ((gx as f32 + 0.15 + 0.7 * h(1)) * size + a.sin() * d, (gz as f32 + 0.15 + 0.7 * h(2)) * size + a.cos() * d, scale * (0.12 + 0.24 * h(30 + k)))
+                    } else { ((gx as f32 + h(20 + k)) * size, (gz as f32 + h(40 + k)) * size, 0.14 + 0.34 * h(30 + k) * h(50 + k)) };
+                    if gap(x, z) { continue; }
+                    self.debris.lay(x, z, s, &mut self.rng);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn move_stones(&mut self, dt: f32) {
+        let (hvx, hvz) = (self.hero.vx, self.hero.vz);
+        let hero_pace = (hvx * hvx + hvz * hvz).sqrt();
+        let mut awake = self.debris.chunks.iter().filter(|c| !c.asleep).count();
+        for k in 0..self.debris.chunks.len() {
+            let c = self.debris.chunks[k];
+            // The feet of the crowd kick the small ones about.
+            let (dx, dz) = (c.p.x - self.hero.x, c.p.z - self.hero.z);
+            if c.scale < 0.60 && awake < 260 && (k as u32 + self.tick) % 4 == 0 && dx * dx + dz * dz < 1600.0 && c.v.dot(c.v) < 4.0 && c.p.y < ground(c.p.x, c.p.z) + 0.9 {
+                if let Some(j) = self.nearest(c.p.x, c.p.z, 0.45 + c.scale, &[]) {
+                    let e = self.enemies[j];
+                    let v = (e.vx * e.vx + e.vz * e.vz).sqrt();
+                    if v > 2.0 && e.hop < 0.4 && self.rng.f() < 0.30 {
+                        let d = self.rng.dir();
+                        let force = (0.55 + 0.35 * e.scale).min(2.0) / (0.6 + c.scale);
+                        let m = &mut self.debris.chunks[k];
+                        m.wake();
+                        m.v = m.v.add(v3(e.vx * force + d.x, (1.2 + 0.25 * v) * force, e.vz * force + d.z));
+                        m.spin = m.spin.add(v3(e.vz, d.y * 3.0, -e.vx).mul(1.4));
+                        awake += 1;
+                        continue;
+                    }
+                }
+            }
+            if c.scale < 0.22 && dx * dx + dz * dz > 4.0 { continue; }
+            if c.p.y > ground(c.p.x, c.p.z) + 1.8 + c.scale { continue; }
+            let q = c.v.x * c.v.x + c.v.z * c.v.z;
+            if q > 30.0 && !c.asleep {
+                let v = q.sqrt();
+                let (ax, bx, az, bz) = self.rows(c.p.x, c.p.z, c.scale + 0.6);
+                for cz in az..bz + 1 {
+                    for j in self.start[cz * GRID + ax] as usize..self.start[cz * GRID + bx + 1] as usize {
+                        let (px, pz, pr) = self.pos[j];
+                        let (dx, dz) = (px - c.p.x, pz - c.p.z);
+                        let r = c.scale + pr * 0.7;
+                        if dx * dx + dz * dz < r * r { self.hit(j, v * c.scale * 5.0 * dt * 60.0, c.v.x * 0.8, v * 0.4, c.v.z * 0.8, Harm::Plain); }
+                    }
+                }
+            } else if c.scale > 0.5 && c.asleep { self.shove(c.p.x, c.p.z, c.scale * 0.9, usize::MAX); }
+            // The hero kicks them aside.
+            let (dx, dz) = (c.p.x - self.hero.x, c.p.z - self.hero.z);
+            let r = c.scale + 0.7;
+            if self.hero.lift < 0.5 && dx * dx + dz * dz < r * r {
+                let d = v3(dx, 0.0, dz).norm();
+                // A running foot throws a small stone up and ahead, and a large one only a little.
+                let light = 1.0 / (0.7 + 2.2 * c.scale * c.scale);
+                let up = self.rng.range(0.25, 0.55) * hero_pace.min(16.0) * light;
+                let m = &mut self.debris.chunks[k];
+                m.wake();
+                let along = m.v.x * d.x + m.v.z * d.z;
+                let want = (hvx * d.x + hvz * d.z).max(1.5) * (0.55 + 0.75 * light);
+                if along < want { m.v = m.v.add(d.mul(want - along)); m.v.y = m.v.y.max(up); m.spin = m.spin.add(v3(hvz, 0.0, -hvx).mul(0.8 * light)); }
+                m.p = m.p.add(d.mul(0.03));
+            }
+        }
+        // A strong flow breaks the stones that stand in its way.
+        if self.water.on {
+            let mut k = 0usize;
+            while k < self.decor.len() {
+                let d = self.decor[k];
+                let (_, deep, vx, vz) = self.water.at(d.x, d.z);
+                let v = (vx * vx + vz * vz).sqrt();
+                if deep > 1.2 && v > 9.0 {
+                    self.decor[k].hp -= dt * v * deep * 6.0;
+                    if self.decor[k].hp <= 0.0 {
+                        let d = self.decor.swap_remove(k);
+                        self.shatter(&d, d.x - vx, d.z - vz, 6.0, v * 0.6);
+                        continue;
+                    }
+                }
+                k += 1;
+            }
+        }
+        let clock = std::time::Instant::now();
+        self.debris.step(dt, &self.world.field, &self.water);
+        self.parts_ms[0] += (clock.elapsed().as_secs_f32() * 1000.0 - self.parts_ms[0]) * 0.05;
+        // Mist flies off the crest of the great wave.
+        let surge = self.world.field.surge;
+        if surge.height > 5.0 {
+            // Few clouds that hide much look like many thin ones, and cost a third.
+            // A wave that still rises has only thin mist, or else a grey lump would hide it.
+            let grows = mix(0.15, 1.0, smooth(5.0, 15.0 * self.world.size.powf(0.7), surge.height));
+            for _ in 0..14 {
+                let turn = self.rng.range(-1.05, 1.05);
+                let front = self.world.field.front(turn.sin()) - self.rng.range(-2.0, 6.0) * self.grown;
+                let way = surge.x.atan2(surge.z) - turn;
+                let (dx, dz) = (way.sin(), way.cos());
+                let (x, z) = (surge.from.0 + dx * front, surge.from.1 + dz * front);
+                let high = self.world.field.surge_at(x, z);
+                if high < 2.0 { continue; }
+                // The crest is as wide as it is far, so the clouds of spray grow with it.
+                let big = self.rng.range(0.9, 2.2) * self.grown * (0.7 + front.max(0.0) / 75.0).min(3.2);
+                let v = v3(dx, 0.0, dz).mul(surge.speed * self.rng.range(0.9, 1.5)).add(v3(0.0, self.rng.range(3.0, 15.0), 0.0)).add(self.rng.dir().mul(2.5));
+                let p = v3(x, self.world.sea + high, z);
+                self.smoke(p, v, v3(0.50, 0.71, 0.80), big, big * 1.7, 0.42 * grows, 1.25);
+                if front < 110.0 { for _ in 0..3 { let (s, off) = (self.rng.range(0.04, 0.10), self.rng.dir().mul(5.0)); self.spark(p.add(off.mul(0.3)), v.add(off), v3(0.40, 0.52, 0.60), s, 1.1); } }
+            }
+        }
+        // Spray, where the water breaks near the hero.
+        if self.water.on && self.particles.len() < 6500 {
+            for _ in 0..90 {
+                let (x, z) = (self.hero.x + self.rng.range(-75.0, 75.0) , self.hero.z + self.rng.range(-75.0, 75.0));
+                let foam = self.water.foam_at(x, z);
+                if foam < 0.45 { continue; }
+                let (top, _, vx, vz) = self.water.at(x, z);
+                let up = self.rng.range(1.5, 6.5) * foam;
+                let v = v3(vx * 0.75, up, vz * 0.75).add(self.rng.dir());
+                if self.rng.f() < 0.25 { self.smoke(v3(x, top + 0.3, z), v, v3(0.30, 0.38, 0.44), 0.7, 1.6, 0.20, 1.0); }
+                else { let s = self.rng.range(0.02, 0.05); self.spark(v3(x, top + 0.1, z), v, v3(0.34, 0.46, 0.55), s, 0.7); }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn spawn(&mut self) {
+        if !self.full && self.time < CHARGE { self.gather_army(); return; }
+        let want = self.wanted();
+        let mut left = if self.full { 90 } else { 30 };
+        let crowd = self.enemies.len() as f32 / MAX_ENEMIES as f32;
+        let far_ones = self.count() > MAX_ENEMIES * 3;
+        // Whoever falls is replaced from the far swarm, so that it really arrives. New ones come out of the ground only
+        // when it can't bring enough.
+        if far_ones { left = if self.enemies.len() * 10 > want * 9 { 0 } else { 25 }; }
+        while self.enemies.len() < want && left > 0 {
+            left -= 1;
+            let a = self.rng.range(0.0, TAU);
+            let mut r = mix(34.0, 66.0, crowd.sqrt()) + self.rng.range(0.0, 24.0);
+            if far_ones { r = self.rng.range(72.0, 84.0); }
+            let (mut x, mut z) = (self.hero.x + a.sin() * r, self.hero.z + a.cos() * r);
+            // In the first minute they keep coming over the hill, as long as it is near.
+            if !self.full && self.time < 55.0 && self.rng.f() < 0.8 {
+                let (hill_x, hill_z) = self.on_hill();
+                let far = (hill_x - self.hero.x) * (hill_x - self.hero.x) + (hill_z - self.hero.z) * (hill_z - self.hero.z);
+                if far > 42.0 * 42.0 && far < 92.0 * 92.0 { x = hill_x; z = hill_z; }
+            }
+            if foothold(x, z).1 { continue; }
+            self.spawn_at(x, z, true);
+        }
+        if self.time > self.next_titan {
+            self.next_titan = self.time + if self.full { 32.0 } else { 55.0 };
+            if self.enemies.len() >= MAX_ENEMIES { self.enemies.pop(); }
+            let (mut x, mut z) = (self.hero.x, self.hero.z);
+            for _ in 0..8 {
+                let a = self.cam_fwd.x.atan2(self.cam_fwd.z) + self.rng.range(-0.5, 0.5);
+                x = self.hero.x + a.sin() * 40.0;
+                z = self.hero.z + a.cos() * 40.0;
+                if !foothold(x, z).1 { break; }
+            }
+            self.spawn_kind(x, z, 3, true);
+            let p = v3(x, ground(x, z), z);
+            for _ in 0..40 {
+                let d = self.rng.dir();
+                self.smoke(p.add(v3(d.x * 4.0, 0.5, d.z * 4.0)), v3(d.x * 6.0, 3.0 + d.y * 2.0, d.z * 6.0), v3(0.16, 0.10, 0.08), 1.8, 1.6, 0.5, 2.2);
+            }
+            self.shake = self.shake.max(0.5);
+            self.sounds.boom += 2;
+        }
+        self.note_new();
+    }
+
+    /// The list has grown since it was sorted, so the positions must grow too.
+    fn note_new(&mut self) {
+        for i in self.pos.len()..self.enemies.len() {
+            let e = self.enemies[i];
+            self.pos.push((e.x, e.z, e.radius));
+        }
+    }
+
+    /// A place on the crest of the hill.
+    fn on_hill(&mut self) -> (f32, f32) {
+        let x = self.rng.range(-58.0, 58.0);
+        (x, crest(x) + self.rng.range(-15.0, 3.0))
+    }
+
+    /// The hero stands alone. A few come one by one, and behind them an army gathers on the hill.
+    #[inline(never)]
+    fn gather_army(&mut self) {
+        if self.time > self.next_scout {
+            self.next_scout = self.time + self.rng.range(0.9, 1.7);
+            let (a, r) = (self.rng.range(-0.75, 0.75), self.rng.range(24.0, 34.0));
+            self.spawn_kind(self.hero.x + a.sin() * r, self.hero.z + a.cos() * r, 0, true);
+        }
+        let want = (ARMY * smooth(0.5, CHARGE - 1.5, self.time)) as usize;
+        for _ in 0..20 {
+            if self.enemies.len() >= want { break; }
+            let (x, z) = self.on_hill();
+            self.spawn_at(x, z, true);
+            let (dx, dz) = (self.hero.x - x, self.hero.z - z);
+            if let Some(e) = self.enemies.last_mut() { e.yaw = dx.atan2(dz); }
+        }
+        self.note_new();
+    }
+
+    #[inline(never)]
+    fn move_hero(&mut self, dt: f32, input: &Input) {
+        let top = 8.2 * (1.0 + 0.08 * self.skills[SPEED] as f32) * (1.0 + 0.45 * smooth(0.5, 4.0, self.hero.fly));
+        let can_fly = self.can_fly();
+        let l = (input.x * input.x + input.z * input.z).sqrt();
+        let (ix, iz) = if l > 0.01 { (input.x / l, input.z / l) } else { (0.0, 0.0) };
+        let h = &mut self.hero;
+        h.gather = (h.gather + CHARGE_RATE * dt).min(CHARGE_RATE);
+        h.dash_wait -= dt;
+        h.dash -= dt;
+        h.hurt = (h.hurt - dt * 2.2).max(0.0);
+        let mut dashed = false;
+        if input.dash && h.dash_wait <= 0.0 && l > 0.01 {
+            h.dash = 0.20; h.dash_wait = 1.5; h.dx = ix; h.dz = iz;
+            dashed = true;
+        }
+        let k = 1.0 - (-dt * 9.0).exp();
+        let (tx, tz) = (ix * top, iz * top);
+        h.vx += (tx - h.vx) * k;
+        h.vz += (tz - h.vz) * k;
+        if h.dash > 0.0 { h.vx = h.dx * 36.0; h.vz = h.dz * 36.0; }
+        else {
+            let v = (h.vx * h.vx + h.vz * h.vz).sqrt();
+            if v > top * 1.4 { h.vx *= top * 1.4 / v; h.vz *= top * 1.4 / v; }
+        }
+        h.x += h.vx * dt;
+        h.z += h.vz * dt;
+        let mut bank = 0.0;
+        if l > 0.01 {
+            let d = turn(h.yaw, ix.atan2(iz));
+            h.yaw += d * (1.0 - (-dt * 10.0).exp());
+            bank = d.clamp(-0.7, 0.7);
+        }
+        h.bank += (bank - h.bank) * (1.0 - (-dt * 7.0).exp());
+        let dashing = h.dash > 0.0;
+        // The hero rides on the water, which carries it along a little.
+        let (top, deep, wx, wz) = self.water.at(h.x, h.z);
+        let to = if deep > 0.1 { (top - ground(h.x, h.z) + 0.05).max(0.0) } else { 0.0 };
+        h.afloat += (to - h.afloat) * (1.0 - (-dt * 7.0).exp());
+        // In the air a spring holds it up, and without that it falls.
+        if !input.fly || !can_fly || h.air <= 0.0 || h.hp <= 0.0 { h.flying = false; }
+        else if h.dash <= 0.0 && (h.flying || h.air > 0.12) { h.flying = true; }
+        let landing = h.fly > 0.0 && !h.flying;
+        if h.flying {
+            h.air = (h.air - dt / FLIGHT).max(0.0);
+            h.fly_v += ((ALOFT - h.fly) * 9.0 - h.fly_v * 4.6) * dt;
+        } else {
+            if h.fly <= 0.0 { h.air = (h.air + dt / REST).min(1.0); }
+            h.fly_v -= 15.0 * dt;
+        }
+        h.fly += h.fly_v * dt;
+        let mut landed = 0.0f32;
+        if h.fly <= 0.0 { if landing { landed = -h.fly_v; } h.fly = 0.0; h.fly_v = h.fly_v.max(0.0); }
+        // A plate that falls away or stands higher does not pull the hero down or throw it up at once.
+        let plate = foothold(h.x, h.z).0;
+        let rate = if plate > h.plate { 13.0 } else { 3.2 };
+        h.plate += (plate - h.plate) * (1.0 - (-dt * rate).exp());
+        h.lift = (h.afloat + h.fly + h.plate - plate).max(-0.6);
+        if deep > 0.8 { h.x += wx * 0.22 * dt; h.z += wz * 0.22 * dt; }
+        for d in self.decor.iter() {
+            let r = d.radius + 0.35;
+            let (dx, dz) = (h.x - d.x, h.z - d.z);
+            let q = dx * dx + dz * dz;
+            if d.radius > 0.0 && q < r * r && q > 1e-6 {
+                let s = r / q.sqrt();
+                h.x = d.x + dx * s;
+                h.z = d.z + dz * s;
+            }
+        }
+        let p = v3(self.hero.x, ground(self.hero.x, self.hero.z) + self.hero.lift + 1.0, self.hero.z);
+        if landed > 4.0 {
+            // It lands with all its weight.
+            self.blast(self.hero.x, self.hero.z, 4.6, 30.0 * self.power(), 12.0, Harm::Plain);
+            self.fling(self.hero.x, self.hero.z, 8.0, 10.0);
+            self.wave(self.hero.x, self.hero.z, 24.0, 10.0, 0.5, 0.0, 0.0, Harm::Plain);
+            self.shake = self.shake.max(0.45);
+            self.sounds.boom += 1;
+        }
+        if self.hero.flying && self.tick % 2 == 0 {
+            // Light falls from its robe.
+            let d = self.rng.dir();
+            self.spark(p.add(v3(d.x * 0.5, -1.0, d.z * 0.5)), v3(d.x * 1.2 - self.hero.vx * 0.1, -3.0, d.z * 1.2 - self.hero.vz * 0.1), CYAN.mul(1.6), 0.05, 0.7);
+        }
+        if dashed { self.sounds.dash += 1; self.light(p, CYAN.mul(60.0), 12.0, 0.4); }
+        if dashing {
+            for _ in 0..5 {
+                let d = self.rng.dir();
+                self.spark(p.add(d.mul(0.5)), d.mul(2.5).add(v3(self.hero.vx * -0.15, 0.0, self.hero.vz * -0.15)), CYAN.mul(1.7), 0.05, 0.5);
+            }
+            self.glow(p, CYAN, 0.8, -1.0, 0.8, 0.30, false);
+            if self.hero.fly < 2.0 { self.blast(self.hero.x, self.hero.z, 2.4, 40.0 * self.power(), 13.0, Harm::Plain); }
+        }
+    }
+
+    /// The hero learns to fly after some levels. In the large battles it can from the beginning.
+    pub fn can_fly(&self) -> bool { self.full || self.level >= WINGS }
+
+    /// The push of the neighbours. This loop is the hottest one, so it is a small function, which the
+    /// compiler keeps in registers.
+    #[inline(never)]
+    fn push_of(&self, x: f32, z: f32, radius: f32) -> (f32, f32) {
+        let (cx, cz) = self.cell(x, z);
+        let ax = if cx > 0 { cx - 1 } else { 0 };
+        let bx = if cx + 1 < GRID { cx + 1 } else { cx };
+        let az = if cz > 0 { cz - 1 } else { 0 };
+        let bz = if cz + 1 < GRID { cz + 1 } else { cz };
+        let (mut px, mut pz) = (0.0f32, 0.0f32);
+        for row in az..bz + 1 {
+            let a = self.start[row * GRID + ax] as usize;
+            let b = self.start[row * GRID + bx + 1] as usize;
+            let (x2, z2) = push_from(&self.near[a..b], x, z, radius);
+            px += x2;
+            pz += z2;
+        }
+        (px, pz)
+    }
+
+    /// For the check `--crowd`: those near enough to climb, those that go around others, those held up, those on backs, and the highest back.
+    pub fn crowd(&self) -> (usize, usize, usize, usize, f32) {
+        let (mut near, mut around, mut held, mut backs, mut highest) = (0usize, 0usize, 0usize, 0usize, 0.0f32);
+        for e in self.enemies.iter() {
+            let (dx, dz) = (e.x - self.hero.x, e.z - self.hero.z);
+            if dx * dx + dz * dz > CLIMBERS * CLIMBERS { continue; }
+            near += 1;
+            if e.side != 0.0 { around += 1; }
+            if e.stuck > PATIENCE { held += 1; }
+            if e.on_pile { backs += 1; highest = highest.max(e.hop); }
+        }
+        (near, around, held, backs, highest)
+    }
+
+    /// How many stand in the cell of this place.
+    fn standing(&self, x: f32, z: f32) -> i32 {
+        let (cx, cz) = self.cell(x, z);
+        let c = cz * GRID + cx;
+        self.start[c + 1] as i32 - self.start[c] as i32
+    }
+
+    /// Looks ahead and to both sides, as one that stands at `x`, `z` and wants to go along `nx`, `nz`. Gives the side to
+    /// go around on, or 0 if the way ahead is as good, and whether the way ahead is full.
+    fn way_around(&self, x: f32, z: f32, nx: f32, nz: f32, side: f32) -> (f32, bool) {
+        let ahead = self.standing(x + nx * 1.6, z + nz * 1.6) + self.standing(x + nx * 3.2, z + nz * 3.2);
+        if ahead < QUEUE { return (0.0, false); }
+        let look = |s: f32| {
+            let (ax, az) = (nx * 0.5 + nz * s * 0.87, nz * 0.5 - nx * s * 0.87);
+            // It keeps to the side that it has chosen, unless the other one is clearly better.
+            self.standing(x + ax * 2.0, z + az * 2.0) + self.standing(x + ax * 3.8, z + az * 3.8) - if s == side { 1 } else { 0 }
+        };
+        let (left, right) = (look(-1.0), look(1.0));
+        let least = left.min(right);
+        if least + 1 >= ahead { return (0.0, true); }
+        (if left < right { -1.0 } else { 1.0 }, true)
+    }
+
+    /// What one that climbs finds around it: the push of those at its own height, the highest back below its feet,
+    /// and the back of the next one that is a step higher. The last two are -1 if there is none.
+    #[inline(never)]
+    /// With `firm`, only those that stand on the ground or on others carry it, and not those that fly past.
+    fn pile_at(&self, me: usize, firm: bool) -> (f32, f32, f32, f32) {
+        let e = &self.enemies[me];
+        let (hop, tall) = (e.hop, BACK * e.scale);
+        let (mut px, mut pz, mut floor, mut step) = (0.0f32, 0.0f32, -1.0f32, -1.0f32);
+        let (to_x, to_z) = (self.hero.x - e.x, self.hero.z - e.z);
+        let (ax, bx, az, bz) = self.rows(e.x, e.z, 1.3);
+        for cz in az..bz + 1 {
+            for j in self.start[cz * GRID + ax] as usize..self.start[cz * GRID + bx + 1] as usize {
+                if j == me { continue; }
+                let o = &self.enemies[j];
+                if o.hp <= 0.0 || o.hop < -0.2 { continue; }
+                let (dx, dz) = (e.x - o.x, e.z - o.z);
+                let q = dx * dx + dz * dz;
+                let r = (e.radius + o.radius.min(1.6)) * 0.88;
+                // On the ground the crowd keeps them a little apart, so they reach for a back that is a step away.
+                let reach = if firm { r * 1.3 } else { r };
+                if q > reach * reach { continue; }
+                let d = q.sqrt() + 1e-3;
+                let back = o.hop + BACK * o.scale;
+                if back <= hop + 0.16 {
+                    if d < r * 0.80 && (!firm || o.on_pile || o.hop <= 0.02) { floor = floor.max(back); }
+                } else {
+                    // This one is beside it. It pushes, and its back is the next step.
+                    let same = (o.hop - hop).abs() < 0.8 * tall;
+                    let k = (r - d).max(0.0) / d * if same { 0.30 } else { 0.12 };
+                    // On the ground those below must not push it off again while it climbs.
+                    if !firm || o.on_pile {
+                        px += dx * k;
+                        pz += dz * k;
+                    }
+                    // Only one that stands firmly itself can carry another. Two in the air cannot pull each other up.
+                    if (o.on_pile || o.hop <= 0.02) && (!firm || dx * to_x + dz * to_z < 0.0) && back < hop + 2.6 * tall && (step < 0.0 || back < step) { step = back; }
+                }
+            }
+        }
+        (px, pz, floor, step)
+    }
+
+    /// Flames, drops and small arcs on those that suffer.
+    #[inline(never)]
+    fn show_signs(&mut self, signs: &Vec<Sign>) {
+        let mut arcs = 0;
+        for s in signs.iter() {
+            let d = self.rng.dir();
+            let p = s.p.add(v3(d.x * 0.4 * s.scale, d.y * 0.35 * s.scale, d.z * 0.4 * s.scale));
+            let life = self.rng.range(0.30, 0.60);
+            match s.harm {
+                Harm::Fire => {
+                    if self.particles.len() < MAX_PARTICLES {
+                        self.particles.push(Particle { p, v: v3(d.x * 0.5, 1.6, d.z * 0.5), color: EMBER, size: 0.30 * s.scale, grow: -0.40 * s.scale, alpha: 0.55,
+                            age: 0.0, life, drag: 0.5, fall: -3.0, kind: 2 });
+                    }
+                    if self.rng.f() < 0.25 { self.smoke(p.add(v3(0.0, 0.5 * s.scale, 0.0)), v3(0.0, 1.8, 0.0), v3(0.05, 0.045, 0.045), 0.22 * s.scale, 0.6, 0.30, 1.1); }
+                    if self.flashes.len() < 50 && self.rng.f() < 0.12 { self.light(s.p.add(v3(0.0, 0.8, 0.0)), EMBER.mul(9.0), 5.0, 0.5); }
+                    // The fire jumps over, but each time it is weaker, so that it goes out.
+                    if s.spreads {
+                        let left = self.enemies[s.from].burning * 0.7;
+                        if left > 0.8 { if let Some(j) = self.nearest(s.p.x, s.p.z, 2.0, &[s.from]) { let e = &mut self.enemies[j]; if e.burning <= 0.0 { e.burning = left; } } }
+                    }
+                }
+                Harm::Shock => {
+                    self.spark(p, d.mul(3.5), VIOLET.mul(1.7), 0.022, 0.22);
+                    if s.spreads && arcs < 4 && self.bolts.len() < 90 {
+                        if let Some(j) = self.nearest(s.p.x, s.p.z, 3.4, &[s.from]) {
+                            let e = self.enemies[j];
+                            self.bolt(s.p, v3(e.x, e.y + e.hop + 0.5 * e.scale, e.z), VIOLET.mul(0.9), 0.12, 0.12, 0.5);
+                            arcs += 1;
+                        }
+                    }
+                }
+                Harm::Wound => {
+                    // Drops are solid and dark, so they are small smoke that falls.
+                    if self.particles.len() < MAX_PARTICLES {
+                        self.particles.push(Particle { p, v: v3(d.x * 1.8, 1.2 + d.y, d.z * 1.8), color: v3(0.75, 0.012, 0.02), size: 0.09 * s.scale, grow: 0.0, alpha: 0.95,
+                            age: 0.0, life: 0.6, drag: 0.4, fall: 14.0, kind: 1 });
+                    }
+                }
+                Harm::Frost => self.smoke(p, v3(0.0, -0.3, 0.0), v3(0.30, 0.40, 0.48), 0.22 * s.scale, 0.5, 0.16, 0.8),
+                Harm::Plain => {}
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn move_enemies(&mut self, dt: f32) {
+        let n = self.enemies.len();
+        let (hx, hz) = (self.hero.x, self.hero.z);
+        let mut touching = 0.0f32;
+        let turn_rate = 1.0 - (-dt * 7.0).exp();
+        let calm = (-dt * 5.0).exp();
+        let mut slams: Vec<(f32, f32)> = Vec::new();
+        let mut thuds: Vec<(V3, f32)> = Vec::new();
+        let field = self.world.field;
+        let (wild, wet, open) = (field.active(), self.water.on, self.world.broken > 0.02);
+        let leave = self.far_count > 20_000;
+        // The army waits on the hill, and then it runs.
+        let waits = !self.full && self.time < CHARGE;
+        let runs = !self.full && self.time >= CHARGE && self.time < CHARGE + 12.0;
+        let lift = self.hero.lift;
+        // They only climb when the hero is out of reach.
+        let aloft = self.hero.fly > 1.6 && self.hero.hp > 0.0;
+        let power = self.power();
+        let mut signs: Vec<Sign> = Vec::new();
+        // When the air is full of particles, each creature gives off fewer.
+        let clear = (1.0 - self.particles.len() as f32 / 6500.0).max(0.0);
+        for i in 0..n {
+            let (x, z, radius) = self.pos[i];
+            let (mut px, mut pz) = self.push_of(x, z, radius.min(0.8));
+            let around = (hx - x) * (hx - x) + (hz - z) * (hz - z);
+            let climbs = aloft && around < PILE * PILE && self.enemies[i].kind < 3;
+            let me = self.enemies[i];
+            // They think in turns, about eight times a second.
+            if !waits && field.time - me.thought > 0.09 + 0.06 * me.seed {
+                let away = around.sqrt() + 1e-3;
+                let (nx, nz) = ((hx - x) / away, (hz - z) / away);
+                let (side, packed) = if away > 3.0 { self.way_around(x, z, nx, nz, me.side) } else { (0.0, false) };
+                let passed = (field.time - me.thought).min(0.5);
+                // Whoever is blown away is not held up.
+                let came = ((me.x - me.old_x) * nx + (me.z - me.old_z) * nz) / (me.speed * passed + 1e-4);
+                let e = &mut self.enemies[i];
+                e.side = side;
+                e.stuck = if came > -0.7 && came < 0.45 && packed { (e.stuck + passed).min(2.0) } else { (e.stuck - 0.5 * passed).max(0.0) };
+                e.old_x = me.x; e.old_z = me.z; e.thought = field.time;
+            }
+            // Of those that have tried and still can't come forward, two in five climb. The others carry them.
+            let mounts = !aloft && self.enemies[i].stuck > PATIENCE && me.hop < LAYERS + 0.6 && me.seed < 0.4 && me.kind < 3 && around > 2.5 * 2.5 && around < CLIMBERS * CLIMBERS;
+            let (mut floor, mut next) = (-1.0f32, -1.0f32);
+            if climbs || mounts || me.on_pile {
+                let (x2, z2, under, step) = self.pile_at(i, !aloft);
+                px = x2; pz = z2; floor = under; next = step;
+            }
+            let e = &mut self.enemies[i];
+            let (dx, dz) = (hx - e.x, hz - e.z);
+            let far = (dx * dx + dz * dz).sqrt() + 1e-3;
+            // Large ones shove their neighbours aside, below, and are not shoved.
+            if radius > 0.95 { px *= 0.12; pz *= 0.12; }
+            // The crowd may push it over an edge too, so its way begins here.
+            let (from_x, from_z) = (e.x, e.z);
+            let l = (px * px + pz * pz).sqrt();
+            let most = 0.5;
+            if l > most { px *= most / l; pz *= most / l; }
+            e.x += px * 0.34;
+            e.z += pz * 0.34;
+            // They come in curves, and not all on the same one.
+            let sway = (e.seed - 0.5) * 1.3 * (far * 0.05).min(1.0) * if e.side == 0.0 { 1.0 } else { 0.3 } + 1.1 * e.side;
+            let (nx, nz) = (dx / far, dz / far);
+            let (mut wx, mut wz) = ((nx + nz * sway) * e.speed, (nz - nx * sway) * e.speed);
+            let near = 0.55 + radius;
+            if far < near && !climbs { wx = -nx * 2.0; wz = -nz * 2.0; }
+            // They press toward the place below the hero.
+            if aloft && far < 60.0 { wx *= 1.7; wz *= 1.7; }
+            if climbs { let k = (far / 1.2).min(1.0) * 1.3; wx = nx * e.speed * k; wz = nz * e.speed * k; }
+            if waits && far > 37.0 { wx = 0.0; wz = 0.0; }
+            if runs && far > 16.0 { wx *= 1.75; wz *= 1.75; }
+            if e.burning + e.shocked + e.bleeding + e.chilled > 0.0 {
+                let pace = suffer(e, dt, power, field.time, &mut self.rng, if far < 60.0 { clear } else { 0.0 }, i, &mut signs);
+                // One that burns runs about.
+                let a = if e.burning > 0.0 && far > 3.0 { (field.time * 2.6 + e.seed * 40.0).sin() * 1.3 } else { 0.0 };
+                let (c, s) = (a.cos() * pace, a.sin() * pace);
+                let old = wx;
+                wx = wx * c - wz * s;
+                wz = wz * c + old * s;
+            }
+            let grounded = e.hop <= 0.0 || e.on_pile;
+            if grounded {
+                e.vx = wx + (e.vx - wx) * calm;
+                e.vz = wz + (e.vz - wz) * calm;
+            }
+            let weight = [1.0f32, 1.0, 0.6, 0.22][e.kind];
+            if wild {
+                let g = field.gust(e.x, e.z);
+                if g.grip > 0.0 {
+                    let k = 1.0 - (-g.grip * weight * dt).exp();
+                    let pace = if g.wet > 0.0 { pace_in_water(e.seed) } else { 1.0 };
+                    e.vx += (g.x * pace - e.vx) * k;
+                    e.vz += (g.z * pace - e.vz) * k;
+                    let up = (g.lift * weight).max(if e.kind < 3 && g.wet > 0.0 { drift(e.seed, field.time, g.wet) } else { 0.0 });
+                    if up > e.hop + 0.2 { e.vy += ((up - e.hop) * 2.2 + GRAVITY * 0.12 - e.vy) * k; e.vy += GRAVITY * dt * k.sqrt(); if e.hop <= 0.0 { e.hop = 0.01; } }
+                    if g.doom > 0.0 && e.kind < 3 && self.rng.f() < g.doom * weight * dt { e.hp = 0.0; e.end = 1; e.kx = e.vx; e.ky = e.vy.max(4.0); e.kz = e.vz; }
+                }
+            }
+            let (mut rolls, mut swimming) = (false, false);
+            if wet {
+                let (top, deep, fx, fz) = self.water.at(e.x, e.z);
+                if deep > 0.35 * e.scale {
+                    // It floats, and the flow drags it along. The water puts the fire out.
+                    // In calm water it swims to the hero, and in a strong flow it can't do much.
+                    let v2 = fx * fx + fz * fz;
+                    let swims = 0.35 + 0.45 * (1.0 - v2 / 36.0).max(0.0);
+                    e.burning = 0.0;
+                    swimming = true;
+                    let k = 1.0 - (-dt * 3.4 * weight * deep.min(1.6)).exp();
+                    let pace = if deep > 2.5 { pace_in_water(e.seed) } else { 1.0 };
+                    e.vx += (fx * pace + wx * swims - e.vx) * k;
+                    e.vz += (fz * pace + wz * swims - e.vz) * k;
+                    let mut rest = (top - ground(e.x, e.z) - 0.55 * e.scale).max(0.0);
+                    // In deep water it is pulled under, and turns over and over.
+                    if deep > 2.5 {
+                        rest = drift(e.seed, field.time, rest);
+                        rolls = e.kind < 3;
+                    }
+                    // The wave runs away below it faster than it would fall, so the water has to hold on to it.
+                    // Without this, whole crowds hang in the air above the crest. A few may be thrown out.
+                    if rolls && e.hop > rest && e.seed < 0.93 {
+                        let hold = 1.0 - (-dt * 9.0).exp();
+                        e.hop += (rest - e.hop) * hold;
+                        e.vy -= e.vy.max(0.0) * hold;
+                    }
+                    if rest > 0.0 && e.hop < rest + 0.4 {
+                        e.vy += ((rest - e.hop) * 5.0 - e.vy) * (1.0 - (-dt * 9.0).exp()) + GRAVITY * dt;
+                        e.hop = e.hop.max(0.01);
+                    }
+                    // Those inside the great wave are carried a long way before they drown.
+                    if v2 > 60.0 { e.hp -= dt * v2 * if rolls { 0.004 } else { 0.05 } * weight; if e.hp <= 0.0 { e.end = 1; e.kx = fx; e.ky = 5.0; e.kz = fz; } }
+                }
+            }
+            if rolls || (e.tumble != 0.0 && e.hop > 0.6) { e.tumble += dt * (1.6 + 4.0 * e.seed); }
+            else if e.tumble != 0.0 {
+                // It lands on its feet again.
+                let rest = (e.tumble / TAU).ceil() * TAU;
+                e.tumble = (e.tumble + dt * 9.0).min(rest);
+                if e.tumble >= rest - 0.01 { e.tumble = 0.0; }
+            }
+            e.x += e.vx * dt;
+            e.z += e.vz * dt;
+            if !open || !cross_plates(e, from_x, from_z, dt, hx, hz, &mut thuds) {
+                if e.hop < 0.0 { e.hop = (e.hop + dt * 2.6 * e.scale).min(0.0); }
+                if e.hop > 0.0 || e.vy > 0.0 {
+                    e.hop += e.vy * dt;
+                    e.vy -= GRAVITY * dt;
+                    if e.hop <= 0.0 { e.hop = 0.0; e.vy = 0.0; }
+                }
+            }
+            let mut upright = 0.0f32;
+            e.on_pile = false;
+            if floor > 0.0 && ((e.hop <= floor && e.vy <= 0.5) || (e.climb > 0.3 && e.hop <= floor + 0.25 && e.vy < 6.0)) {
+                // The backs below carry it.
+                e.hop = e.hop.max(floor);
+                e.vy = 0.0;
+                e.on_pile = true;
+                e.tumble = 0.0;
+            }
+            if climbs && e.hop < lift - 0.5 && (e.on_pile || e.hop < 0.05 || next > 0.0) && e.chilled <= 0.0 {
+                if next > e.hop {
+                    // It takes hold of the next one and pulls itself up.
+                    let pull = 3.1 + 2.4 * e.seed;
+                    if e.vy < pull { e.vy = pull; }
+                    e.hop = e.hop.max(0.01);
+                    upright = 1.0;
+                } else if e.on_pile && far < 2.4 && lift - e.hop < 3.4 && self.rng.f() < dt * 2.2 {
+                    // The topmost ones jump at him.
+                    let up = (lift + 0.4 - e.hop).max(0.4);
+                    e.vy = (2.0 * GRAVITY * up).sqrt();
+                    e.vx = dx * 1.6; e.vz = dz * 1.6;
+                    e.on_pile = false;
+                    e.climb = 0.0;
+                }
+            }
+            if mounts && !swimming && e.chilled <= 0.0 && next > e.hop && next <= LAYERS && (e.on_pile || e.hop < 0.05 || e.climb > 0.02) {
+                // It holds on from the first frame until it is up. `climb` is about 0.1 after that frame.
+                e.vy = e.vy.max(2.6 + 1.2 * e.seed);
+                // Without this it would fall back before it is above the one ahead.
+                e.vx = nx * e.speed; e.vz = nz * e.speed;
+                e.hop = e.hop.max(0.01);
+                upright = 0.7;
+            }
+            if e.hop > e.climb * 0.3 && !e.on_pile && e.vy > 2.0 && climbs { upright = 1.0; }
+            e.climb += (upright - e.climb) * (1.0 - (-dt * 10.0).exp());
+            e.flash *= (-dt * 9.0).exp();
+            let v = (e.vx * e.vx + e.vz * e.vz).sqrt();
+            e.phase += dt * (2.0 + v.min(10.0) * 2.1) / e.scale.sqrt();
+            if e.phase > 1000.0 { e.phase -= 159.0 * TAU; }
+            if (i as u32 + self.tick) & 1 == 0 && v > 0.4 {
+                let want = (dx + e.vx * 0.4).atan2(dz + e.vz * 0.4);
+                e.yaw += turn(e.yaw, want) * (turn_rate * 1.8).min(1.0);
+            }
+            e.y = ground(e.x, e.z);
+            // They reach as high as they are tall, and a giant reaches high into the air.
+            let above = lift - e.hop;
+            if far < near + 0.45 && above < 0.9 + 0.8 * e.scale && above > -1.0 {
+                touching += [1.0, 1.0, 3.0, 9.0][e.kind];
+            }
+            if e.kind == 3 {
+                e.timer -= dt;
+                if e.timer <= 0.0 && far < 15.0 { e.timer = 4.2; slams.push((hx, hz)); }
+            }
+            if far > BEHIND && leave { e.hp = 0.0; e.end = 2; }
+            else if far > FAR {
+                for _ in 0..4 {
+                    let a = self.rng.range(0.0, TAU);
+                    let r = self.rng.range(62.0, 86.0);
+                    e.x = hx + a.sin() * r;
+                    e.z = hz + a.cos() * r;
+                    if !foothold(e.x, e.z).1 { break; }
+                }
+                e.y = ground(e.x, e.z);
+                e.hop = -1.5 * e.scale;
+                e.vx = 0.0; e.vz = 0.0;
+            }
+        }
+        self.show_signs(&signs);
+        if runs && n > 0 {
+            // The army raises dust, and the ground trembles.
+            for _ in 0..5 {
+                let e = self.enemies[self.rng.below(n)];
+                let away = (e.x - hx) * (e.x - hx) + (e.z - hz) * (e.z - hz);
+                if away < 24.0 * 24.0 { continue; }
+                self.smoke(v3(e.x, e.y + 0.5, e.z), v3(e.vx * 0.3, 1.1, e.vz * 0.3), v3(0.30, 0.25, 0.20), 1.4, 1.7, 0.20, 2.6);
+            }
+            self.shake = self.shake.max(0.30);
+            if self.tick % 22 == 0 { self.sounds.boom += 1; }
+        }
+        for (p, scale) in thuds.iter() {
+            // Dust where one has landed hard.
+            if self.particles.len() > 6000 { break; }
+            for _ in 0..3 {
+                let d = self.rng.dir();
+                self.smoke(*p, v3(d.x * 2.6, 0.7, d.z * 2.6), v3(0.13, 0.10, 0.08), 0.35 * scale, 0.9, 0.30, 0.9);
+            }
+        }
+        for (x, z) in slams.iter() { self.strikes.push(Strike { x: *x, z: *z, wait: 1.15, total: 1.15, radius: 5.5, hostile: true }); }
+        // Large ones and rocks push the rest away.
+        for i in 0..n {
+            if self.pos[i].2 > 0.95 { let (x, z, r) = self.pos[i]; self.shove(x, z, r + 0.35, i); }
+        }
+        for k in 0..self.decor.len() {
+            let d = self.decor[k];
+            if d.radius > 0.4 { self.shove(d.x, d.z, d.radius + 0.3, usize::MAX); }
+        }
+        if touching > 0.0 && self.hero.dash <= 0.0 && self.hero.hp > 0.0 {
+            let danger = if self.full { 0.9 + self.time / 150.0 } else { 0.40 + self.time / 320.0 };
+            self.hurt(touching.min(9.0) * 2.6 * danger * dt, touching > 0.0 && self.hero.hurt <= 0.05);
+        }
+    }
+
+    #[inline(never)]
+    fn hurt(&mut self, damage: f32, loud: bool) {
+        if self.immortal { return; }
+        // The first minute is gentler, so that a new player can learn the keys.
+        let learning = if self.full { 1.0 } else { (0.5 + self.time / 120.0).min(1.0) };
+        self.hero.hp = (self.hero.hp - damage * learning).max(0.0);
+        if loud { self.hero.hurt = self.hero.hurt.max(0.55); self.sounds.hurt += 1; }
+    }
+
+    #[inline(never)]
+    fn shove(&mut self, x: f32, z: f32, r: f32, me: usize) {
+        let (ax, bx, az, bz) = self.rows(x, z, r + 1.0);
+        for cz in az..bz + 1 {
+            let a = self.start[cz * GRID + ax] as usize;
+            let b = self.start[cz * GRID + bx + 1] as usize;
+            for j in a..b {
+                if j == me { continue; }
+                let e = &mut self.enemies[j];
+                let (dx, dz) = (e.x - x, e.z - z);
+                let q = dx * dx + dz * dz;
+                let far = r + e.radius.min(0.7) * 0.6;
+                if q < far * far && q > 1e-6 && e.radius < r {
+                    let k = (far / q.sqrt() - 1.0) * 0.5;
+                    e.x += dx * k;
+                    e.z += dz * k;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ weapons
+
+    pub fn power(&self) -> f32 { 1.0 + 0.25 * self.skills[POWER] as f32 }
+    #[inline(never)]
+    fn ready(&mut self, w: usize, dt: f32, every: f32) -> bool {
+        self.wait[w] -= dt * (1.0 + 0.15 * self.skills[TEMPO] as f32);
+        if self.wait[w] > 0.0 { return false; }
+        self.wait[w] = every;
+        true
+    }
+
+    pub fn blades(&self) -> (usize, f32) {
+        let l = self.skills[BLADE];
+        if l == 0 || self.hero.hp <= 0.0 { (0, 0.0) } else { {
+            // Against a larger swarm there are more of them, on a wider ring.
+            let many = barrage(self.count()).sqrt();
+            (((1 + l) as f32 * many + 0.5) as usize, (3.3 + 0.28 * l as f32) * (0.6 + 0.4 * many))
+        } }
+    }
+
+    #[inline(never)]
+    fn weapons(&mut self, dt: f32) {
+        if self.hero.hp <= 0.0 { return; }
+        let power = self.power();
+        let (hx, hz) = (self.hero.x, self.hero.z);
+        let hy = ground(hx, hz) + self.hero.lift.max(0.0);
+        let hand = v3(hx, hy + 1.9, hz);
+
+        // From the air the strikes go far out, and those below the hero are left alone.
+        let aloft = self.hero.fly > 1.6;
+        // A larger swarm gets a larger answer.
+        let many = barrage(self.count());
+
+        let l = self.skills[BOLT];
+        let chains = if l > 0 && self.ready(BOLT, dt, 1.05 * (0.92f32).powi(l as i32 - 1)) { (many.sqrt() + 0.5) as usize } else { 0 };
+        let mut seen: Vec<usize> = Vec::new();
+        for _ in 0..if aloft { chains.min(1) } else { chains } {
+            let before = seen.len();
+            let mut from = hand;
+            let (mut x, mut z) = (hx, hz);
+            let (fx, fz) = (self.cam_fwd.x, self.cam_fwd.z);
+            let mut reach = 17.0;
+            // The first target is ahead of the hero, or anywhere if that side is empty.
+            if self.nearest(hx + fx * 8.0, hz + fz * 8.0, 8.0, &seen).is_some() && self.rng.f() < 0.7 {
+                x = hx + fx * 8.0 + self.rng.range(-5.0, 5.0); z = hz + fz * 8.0 + self.rng.range(-3.0, 3.0);
+            }
+            for step in 0..4 + 4 * l {
+                let j = match self.nearest(x, z, reach, &seen) { Some(j) => j, None => { break; } };
+                seen.push(j);
+                let e = self.enemies[j];
+                let to = v3(e.x, e.y + e.hop + 0.5 * e.scale, e.z);
+                self.bolt(from, to, VIOLET, 0.34, 0.26, 0.9);
+                let (dx, dz) = (e.x - x, e.z - z);
+                let d = (dx * dx + dz * dz).sqrt() + 0.1;
+                self.hit(j, (24.0 + 9.0 * l as f32) * power, dx / d * 6.0, 10.0, dz / d * 6.0, Harm::Shock);
+                self.blast(e.x, e.z, 1.5, (9.0 + 4.0 * l as f32) * power, 9.0, Harm::Shock);
+                for _ in 0..5 {
+                    let v = self.rng.dir().mul(6.0).add(v3(0.0, 3.0, 0.0));
+                    self.spark(to, v, VIOLET.mul(1.8), 0.03, 0.4);
+                }
+                self.glow(to, VIOLET, 0.9, 0.0, 1.2, 0.16, false);
+                if step % 3 == 0 { self.light(to, VIOLET.mul(34.0), 9.0, 0.24); }
+                from = to;
+                // Jump outward, so that a chain crosses the swarm.
+                let a = (e.x - hx).atan2(e.z - hz) + self.rng.range(-1.3, 1.3);
+                x = e.x + a.sin() * 2.6; z = e.z + a.cos() * 2.6;
+                reach = 5.5;
+            }
+            if seen.len() > before { self.sounds.zap += 1; }
+        }
+
+        let l = self.skills[ORB];
+        if l > 0 && self.ready(ORB, dt, 1.45 * (0.93f32).powi(l as i32 - 1)) {
+            let n = ((1 + l / 2) as f32 * many.sqrt() + 0.5) as usize;
+            let ahead = self.cam_fwd.x.atan2(self.cam_fwd.z);
+            for k in 0..n {
+                let mut a = ahead + (k as f32 - (n - 1) as f32 * 0.5) * 0.75 + self.rng.range(-0.35, 0.35);
+                if k > 0 && self.rng.f() < 0.35 { a = self.rng.range(0.0, TAU); }
+                let spot = (hx + a.sin() * 10.0, hz + a.cos() * 10.0);
+                if let Some(j) = self.nearest(spot.0, spot.1, 9.0, &[]) {
+                    a = (self.enemies[j].x - hx).atan2(self.enemies[j].z - hz);
+                }
+                if k == 0 && n == 1 && !aloft && self.rng.f() < 0.5 {
+                    self.orbs.push(Orb { p: hand, v: v3(a.sin() * 27.0, 3.0, a.cos() * 27.0), life: self.rng.range(0.38, 0.72) });
+                    continue;
+                }
+                // It flies in a high curve to a crowd that is farther away.
+                let (x, z) = if aloft { self.crowded(26.0, 52.0, 0.75) } else { self.crowded(17.0, 44.0, 0.75) };
+                let (dx, dz) = (x - hx, z - hz);
+                let life = (dx * dx + dz * dz).sqrt() / 36.0 + 0.25;
+                let rise = (ground(x, z) + 0.6 - hand.y) / life + 4.5 * life;
+                self.orbs.push(Orb { p: hand, v: v3(dx / life, rise, dz / life), life });
+            }
+        }
+        self.move_orbs(dt, l, power);
+
+        let (n, r) = self.blades();
+        if n > 0 {
+            let l = self.skills[BLADE] as f32;
+            self.blade_angle += dt * (3.4 + 0.15 * l);
+            if self.blade_angle > TAU * 50.0 { self.blade_angle -= TAU * 50.0; }
+            for k in 0..n {
+                let a = self.blade_angle + k as f32 / n as f32 * TAU;
+                let (x, z) = (hx + a.sin() * r, hz + a.cos() * r);
+                let (tx, tz) = (a.cos(), -a.sin());
+                let damage = (150.0 + 60.0 * l) * power * dt;
+                let (ax, bx, az, bz) = self.rows(x, z, 1.6);
+                for cz in az..bz + 1 {
+                    let s = self.start[cz * GRID + ax] as usize;
+                    let t = self.start[cz * GRID + bx + 1] as usize;
+                    for j in s..t {
+                        let (px, pz, pr) = self.pos[j];
+                        let q = (px - x) * (px - x) + (pz - z) * (pz - z);
+                        let high = self.enemies[j].hop - self.hero.lift;
+                        if q < (0.9 + pr * 0.5) * (0.9 + pr * 0.5) && (high.abs() < 2.4 || pr > 2.0) {
+                            let up = self.rng.range(5.0, 11.0);
+                            self.hit(j, damage, tx * 11.0 + a.sin() * 5.0, up, tz * 11.0 + a.cos() * 5.0, Harm::Wound);
+                            if self.rng.f() < 0.15 {
+                                let d = self.rng.dir();
+                                self.spark(v3(px, hy + 0.8, pz), v3(tx * 9.0 + d.x * 3.0, 3.0 + d.y * 2.0, tz * 9.0 + d.z * 3.0), CYAN.mul(1.8), 0.03, 0.35);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let l = self.skills[LANCE];
+        if l > 0 && self.ready(LANCE, dt, 2.5 * (0.93f32).powi(l as i32 - 1)) {
+            let n = ((1 + l / 2) as f32 * many + 0.5) as usize;
+            for k in 0..n {
+                // Every third one protects the hero. The others strike the crowds farther away, where one can see them fly.
+                let (mut x, mut z) = if !aloft && (k % 3 == 2 || (n < 3 && self.rng.f() < 0.35)) { self.crowded(8.0, 22.0, 1.25) } else { self.crowded(24.0, 48.0 + 22.0 * self.grown, 0.70) };
+                if let Some(j) = self.nearest(x, z, 6.0, &[]) { x = self.enemies[j].x; z = self.enemies[j].z; }
+                let wait = 0.45 + k as f32 * (0.16f32).min(1.3 / n as f32);
+                self.strikes.push(Strike { x, z, wait, total: wait, radius: 4.0 + 0.5 * l as f32, hostile: false });
+            }
+        }
+
+        let l = self.skills[NOVA];
+        if l > 0 && !aloft && self.ready(NOVA, dt, 5.6 * (0.94f32).powi(l as i32 - 1)) {
+            let lf = l as f32;
+            let reach = (8.5 + 1.8 * lf) * many.sqrt();
+            self.wave(hx, hz, 24.0 * many.sqrt(), reach, 0.8, (34.0 + 15.0 * lf) * power, 15.0, Harm::Frost);
+            if self.far_count > 0 { self.world.pulse(hx, hz, reach * 2.4, 1.0); }
+            self.light(hand, CYAN.mul(80.0), 20.0, 0.5);
+            self.sounds.boom += 1;
+        }
+    }
+
+    /// The place with the largest crowd out of some places ahead of the camera, `from` to `to` metres away.
+    fn crowded(&mut self, from: f32, to: f32, wide: f32) -> (f32, f32) {
+        let ahead = self.cam_fwd.x.atan2(self.cam_fwd.z);
+        let (mut best, mut most) = ((self.hero.x, self.hero.z), -1i32);
+        for _ in 0..7 {
+            let a = ahead + self.rng.range(-wide, wide);
+            let d = self.rng.range(from, to);
+            let (x, z) = (self.hero.x + a.sin() * d, self.hero.z + a.cos() * d);
+            let (ax, bx, az, bz) = self.rows(x, z, 3.5);
+            let mut n = 0i32;
+            for cz in az..bz + 1 { n += self.start[cz * GRID + bx + 1] as i32 - self.start[cz * GRID + ax] as i32; }
+            if n > most { most = n; best = (x, z); }
+        }
+        best
+    }
+
+    /// Throws those around a hit up and away, but does not hurt them.
+    fn fling(&mut self, x: f32, z: f32, r: f32, force: f32) {
+        let (ax, bx, az, bz) = self.rows(x, z, r);
+        for cz in az..bz + 1 {
+            let a = self.start[cz * GRID + ax] as usize;
+            let b = self.start[cz * GRID + bx + 1] as usize;
+            for j in a..b {
+                let (dx, dz) = (self.pos[j].0 - x, self.pos[j].1 - z);
+                let d = (dx * dx + dz * dz).sqrt();
+                if d > r { continue; }
+                let k = 1.0 - 0.7 * d / r;
+                let up = force * k * self.rng.range(0.5, 1.2);
+                let soft = [0.9f32, 0.9, 0.3, 0.0][self.enemies[j].kind];
+                let e = &mut self.enemies[j];
+                if e.hp <= 0.0 || soft == 0.0 { continue; }
+                let f = force * k * soft / (d + 0.5);
+                e.vx += dx * f;
+                e.vz += dz * f;
+                e.vy = e.vy.max(up * soft);
+                e.hop = e.hop.max(0.01);
+                // It turns over in the air.
+                if e.tumble == 0.0 { e.tumble = 0.01; }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn move_orbs(&mut self, dt: f32, level: usize, power: f32) {
+        let mut k = 0usize;
+        while k < self.orbs.len() {
+            let mut o = self.orbs[k];
+            o.life -= dt;
+            o.v.y -= 9.0 * dt;
+            o.p = o.p.add(o.v.mul(dt));
+            let floor = ground(o.p.x, o.p.z) + 0.6;
+            if o.p.y < floor { o.p.y = floor; }
+            for _ in 0..2 {
+                let d = self.rng.dir();
+                self.spark(o.p.add(d.mul(0.2)), d.mul(1.5).add(o.v.mul(0.15)), CYAN.mul(1.4), 0.04, 0.35);
+            }
+            self.orbs[k] = o;
+            if o.life <= 0.0 {
+                let r = 3.0 + 0.45 * level as f32;
+                self.blast(o.p.x, o.p.z, r, (30.0 + 13.0 * level as f32) * power, 15.0, Harm::Fire);
+                self.fling(o.p.x, o.p.z, r * 1.9, 9.0);
+                self.boom(o.p, r, CYAN);
+                self.wave(o.p.x, o.p.z, 20.0, r * 2.0, 0.55, 0.0, 0.0, Harm::Plain);
+                self.shake = self.shake.max(0.16);
+                self.sounds.boom += 1;
+                self.orbs.swap_remove(k);
+            } else { k += 1; }
+        }
+    }
+
+    #[inline(never)]
+    fn bolt(&mut self, a: V3, b: V3, color: V3, width: f32, life: f32, bend: f32) {
+        if self.bolts.len() < 160 {
+            let seed = self.rng.next();
+            self.bolts.push(Bolt { a, b, color, width, age: 0.0, life, bend, seed });
+        }
+    }
+
+    /// The great burst, which clears the screen.
+    #[inline(never)]
+    pub fn burst(&mut self) {
+        let (x, z) = (self.hero.x, self.hero.z);
+        self.hero.charge = 0.0;
+        let power = self.power();
+        // Against a larger swarm it reaches farther, and a rain of lances follows it.
+        let many = barrage(self.count());
+        let wide = many.sqrt().min(2.0);
+        self.wave(x, z, 40.0 * wide, 52.0 * wide, 1.7, 900.0 * power, 25.0, Harm::Shock);
+        self.wave(x, z, 27.0, 30.0, 0.8, 0.0, 0.0, Harm::Plain);
+        self.debris.blast(x, ground(x, z), z, 30.0, 20.0);
+        self.water.splash(x, z, 24.0, 22.0);
+        self.wreck(x, z, 26.0, 260.0, 17.0);
+        if self.count() > MAX_ENEMIES { self.world.pulse(x, z, 110.0 * self.grown, 1.5); }
+        self.white = 1.0;
+        self.slow = 1.0;
+        self.shake = 1.0;
+        self.sounds.burst += 1;
+        let p = v3(x, ground(x, z) + 1.2, z);
+        self.boom(p, 6.0, CYAN.mul(1.6));
+        self.light(p.add(v3(0.0, 3.0, 0.0)), CYAN.mul(420.0), 46.0, 1.1);
+        for k in 0..(14.0 * (many - 1.0)) as usize {
+            let (a, d) = (self.rng.range(0.0, TAU), self.rng.range(16.0, 40.0 + 25.0 * self.grown));
+            let wait = 0.35 + 0.012 * d + 0.4 * (k % 7) as f32 / 7.0;
+            self.strikes.push(Strike { x: x + a.sin() * d, z: z + a.cos() * d, wait, total: wait, radius: 5.0, hostile: false });
+        }
+        let arcs = (14.0 * wide) as usize;
+        for k in 0..arcs {
+            let a = k as f32 / arcs as f32 * TAU;
+            let q = v3(x + a.sin() * 13.0 * wide, 0.0, z + a.cos() * 13.0 * wide);
+            self.bolt(p, v3(q.x, ground(q.x, q.z) + 0.6, q.z), CYAN.mul(1.3), 0.6, 0.5, 2.2);
+        }
+    }
+
+    #[inline(never)]
+    fn move_waves(&mut self, dt: f32) {
+        for k in 0..WAVES {
+            let mut w = self.waves[k];
+            if !w.on { continue; }
+            let before = w.r;
+            w.r += w.speed * dt;
+            if w.damage > 0.0 {
+                for j in 0..self.pos.len() {
+                    let (px, pz, _) = self.pos[j];
+                    let (dx, dz) = (px - w.x, pz - w.z);
+                    let q = dx * dx + dz * dz;
+                    if q < w.r * w.r && q >= before * before {
+                        let d = q.sqrt() + 0.1;
+                        let f = w.force * self.rng.range(0.55, 1.1);
+                        let up = w.force * self.rng.range(0.45, 1.0);
+                        self.hit(j, w.damage, dx / d * f, up, dz / d * f, w.harm);
+                    }
+                }
+                self.wreck_ring(w.x, w.z, before, w.r, w.damage, w.force);
+                // Dust and light along the front.
+                for _ in 0..(w.r * 0.7) as usize + 2 {
+                    let a = self.rng.range(0.0, TAU);
+                    let (x, z) = (w.x + a.sin() * w.r, w.z + a.cos() * w.r);
+                    let p = v3(x, ground(x, z) + 0.3, z);
+                    let v = v3(a.sin() * w.speed * 0.4, self.rng.range(2.0, 7.0), a.cos() * w.speed * 0.4);
+                    if self.rng.f() < 0.35 { self.smoke(p, v.mul(0.6), v3(0.10, 0.085, 0.09), 0.9, 1.3, 0.28, 1.0); }
+                    else { self.spark(p, v, CYAN.mul(1.6), 0.045, 0.6); }
+                }
+                if self.tick % 3 == 0 {
+                    for _ in 0..4 {
+                        let a = self.rng.range(0.0, TAU);
+                        let (x, z) = (w.x + a.sin() * w.r, w.z + a.cos() * w.r);
+                        self.light(v3(x, ground(x, z) + 1.5, z), CYAN.mul(26.0 * w.strength), 11.0, 0.25);
+                    }
+                }
+            }
+            if w.r >= w.max { w.on = false; w.strength = 0.0; }
+            self.waves[k] = w;
+        }
+    }
+
+    #[inline(never)]
+    fn move_strikes(&mut self, dt: f32) {
+        let mut k = 0usize;
+        while k < self.strikes.len() {
+            self.strikes[k].wait -= dt;
+            let s = self.strikes[k];
+            if s.wait > 0.0 { k += 1; continue; }
+            self.strikes.swap_remove(k);
+            let p = v3(s.x, ground(s.x, s.z) + 0.6, s.z);
+            if s.hostile {
+                let (dx, dz) = (self.hero.x - s.x, self.hero.z - s.z);
+                if dx * dx + dz * dz < s.radius * s.radius && self.hero.dash <= 0.0 && self.hero.fly < 3.0 { self.hurt(24.0, true); }
+                self.blast(s.x, s.z, s.radius, 5.0, 13.0, Harm::Plain);
+                self.boom(p, s.radius, EMBER.mul(1.4));
+                self.shake = self.shake.max(0.55);
+                self.sounds.boom += 2;
+            } else {
+                let l = self.skills[LANCE].max(1) as f32;
+                let power = self.power();
+                self.blast(s.x, s.z, s.radius, (75.0 + 30.0 * l) * power, 21.0, Harm::Fire);
+                self.fling(s.x, s.z, s.radius * 2.0, 14.0);
+                self.boom(p, s.radius, GOLD);
+                self.bolt(p.add(v3(0.0, 190.0, 0.0)), p, GOLD.mul(1.5), 1.5, 0.42, 0.0);
+                self.light(p.add(v3(0.0, 3.0, 0.0)), GOLD.mul(110.0), 19.0, 0.45);
+                self.wave(s.x, s.z, 26.0, s.radius * 2.6, 0.7, 0.0, 0.0, Harm::Plain);
+                // The far swarm feels it too.
+                let (dx, dz) = (s.x - self.hero.x, s.z - self.hero.z);
+                if self.far_count > 0 && dx * dx + dz * dz > 1600.0 { self.world.pulse(s.x, s.z, s.radius * 3.0, 0.8); }
+                self.shake = self.shake.max(0.28);
+                self.sounds.lance += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ bodies, particles and crystals
+
+    #[inline(never)]
+    fn move_corpses(&mut self, dt: f32) {
+        let mut k = 0usize;
+        while k < self.corpses.len() {
+            let mut c = self.corpses[k];
+            c.age += dt;
+            if c.age >= c.life { self.corpses.swap_remove(k); continue; }
+            c.v.y -= GRAVITY * dt;
+            c.p = c.p.add(c.v.mul(dt));
+            c.yaw += c.spin.y * dt;
+            c.pitch += c.spin.x * dt;
+            c.roll += c.spin.z * dt;
+            if self.world.field.active() {
+                let g = self.world.field.gust(c.p.x, c.p.z);
+                if g.grip > 0.0 {
+                    let k = 1.0 - (-g.grip * dt).exp();
+                    c.v.x += (g.x - c.v.x) * k;
+                    c.v.z += (g.z - c.v.z) * k;
+                    if g.lift > 0.5 { c.v.y += ((g.lift - c.p.y) * 1.5 - c.v.y) * k; }
+                }
+            }
+            if self.water.on {
+                let (top, deep, fx, fz) = self.water.at(c.p.x, c.p.z);
+                // Bodies hang in the great wave at different depths. In shallow water they float on top.
+                let sunk = if deep > 2.5 { 0.6 + 3.2 * c.seed } else { 0.2 };
+                if deep > 0.3 && c.p.y < top + if deep > 2.5 { 1.5 } else { 0.0 } {
+                    let k = 1.0 - (-dt * 4.0).exp();
+                    c.v.x += (fx - c.v.x) * k;
+                    c.v.z += (fz - c.v.z) * k;
+                    c.v.y += ((top - sunk - c.p.y) * 4.0 - c.v.y) * k + GRAVITY * dt * 0.8;
+                }
+            }
+            let floor = ground(c.p.x, c.p.z) - 0.12 * c.scale;
+            // Between the plates there is no ground.
+            if c.p.y < floor && !(self.world.broken > 0.02 && (c.p.y < floor - 1.5 || gap(c.p.x, c.p.z))) {
+                c.p.y = floor;
+                if c.v.y < -5.0 && self.particles.len() < 6000 && self.rng.f() < 0.4 {
+                    let q = c.p.add(v3(0.0, 0.2, 0.0));
+                    self.smoke(q, v3(c.v.x * 0.2, 0.8, c.v.z * 0.2), v3(0.13, 0.09, 0.075), 0.4 * c.scale, 0.9, 0.30, 0.8);
+                }
+                c.v = if c.v.y < -3.0 { v3(c.v.x * 0.6, c.v.y * -0.36, c.v.z * 0.6) } else { v3(c.v.x * 0.86, 0.0, c.v.z * 0.86) };
+                c.spin = c.spin.mul(0.72);
+            }
+            if c.trail && c.age < 1.3 {
+                let d = self.rng.dir();
+                self.spark(c.p.add(d.mul(0.25)), c.v.mul(0.25).add(d), EMBER.mul(1.5), 0.045, 0.55);
+                if self.tick % 2 == 0 { self.smoke(c.p, d.mul(0.4), v3(0.09, 0.065, 0.06), 0.28, 0.7, 0.22, 0.8); }
+            }
+            self.corpses[k] = c;
+            k += 1;
+        }
+    }
+
+    #[inline(never)]
+    fn move_particles(&mut self, dt: f32) {
+        let mut k = 0usize;
+        while k < self.particles.len() {
+            let q = &mut self.particles[k];
+            q.age += dt;
+            if q.age >= q.life { self.particles.swap_remove(k); continue; }
+            let s = 1.0 / (1.0 + q.drag * dt);
+            q.v = v3(q.v.x * s, q.v.y * s - q.fall * dt, q.v.z * s);
+            q.p = q.p.add(q.v.mul(dt));
+            q.size = if q.kind == 0 { (q.size + q.size * q.grow * dt).max(0.004) } else { (q.size + q.grow * dt).max(0.01) };
+            if q.kind == 0 && q.p.y < -3.4 { q.age = q.life; }
+            k += 1;
+        }
+        let mut k = 0usize;
+        while k < self.bolts.len() {
+            self.bolts[k].age += dt;
+            if self.bolts[k].age >= self.bolts[k].life { self.bolts.swap_remove(k); } else { k += 1; }
+        }
+        let mut k = 0usize;
+        while k < self.flashes.len() {
+            self.flashes[k].age += dt;
+            if self.flashes[k].age >= self.flashes[k].life { self.flashes.swap_remove(k); } else { k += 1; }
+        }
+    }
+
+    pub fn need(&self) -> f32 {
+        let l = self.level as f32;
+        let k = if self.full { 8.0 } else { 1.0 };
+        (11.0 + 6.0 * l + 1.6 * l * l) * k
+    }
+
+    /// The shortest time from one level to the next, in seconds: 16 at first, and later up to 32.
+    fn pause(&self) -> f32 { (14.5 + 1.5 * self.level as f32).min(32.0) }
+
+    #[inline(never)]
+    fn move_gems(&mut self, dt: f32) {
+        let reach = 3.6 * (1.0 + 0.35 * self.skills[MAGNET] as f32);
+        let (hx, hz) = (self.hero.x, self.hero.z);
+        let hy = ground(hx, hz) + self.hero.lift.max(0.0) + 1.1;
+        let mut k = 0usize;
+        let mut vacuum = false;
+        while k < self.gems.len() {
+            let mut g = self.gems[k];
+            let (dx, dz) = (hx - g.x, hz - g.z);
+            let d = (dx * dx + dz * dz).sqrt();
+            if g.pull <= 0.0 {
+                g.vy -= 16.0 * dt;
+                g.y = (g.y + g.vy * dt).max(0.45);
+                if d < reach { g.pull = 0.01; }
+                if d > 100.0 { self.gems.swap_remove(k); continue; }
+            } else {
+                g.pull += dt;
+                let v = (6.0 + g.pull * 42.0) * dt;
+                let up = hy - ground(g.x, g.z);
+                if d < v + 0.5 {
+                    if g.kind == 1 { self.hero.hp = (self.hero.hp + 12.0).min(self.hero.max_hp); }
+                    if g.kind == 2 { vacuum = true; }
+                    self.pouring += g.value;
+                    self.sounds.gem += 1;
+                    self.gems.swap_remove(k);
+                    continue;
+                }
+                g.x += dx / d * v;
+                g.z += dz / d * v;
+                g.y += (up - g.y) * (dt * 8.0).min(1.0);
+            }
+            self.gems[k] = g;
+            k += 1;
+        }
+        if vacuum { for g in self.gems.iter_mut() { if g.pull <= 0.0 { g.pull = 0.01; } } }
+        // Every level stops the fight for a choice. Hundreds of crystals can come at once, so they pour into the bar slowly,
+        // and what is more than one further level is lost.
+        let need = self.need();
+        self.pouring = self.pouring.min(need);
+        let some = self.pouring.min(need * dt / self.pause());
+        self.pouring -= some;
+        self.xp += some;
+        if self.xp >= need && self.choices_left() {
+            self.xp -= need;
+            self.level += 1;
+            self.picks += 1;
+            self.sounds.level += 1;
+        }
+    }
+
+    // ------------------------------------------------------------ levels
+
+    #[inline(never)]
+    fn choices_left(&self) -> bool {
+        let mut n = 0u32;
+        for s in self.skills.iter() { n += (MAX_LEVEL - *s) as u32; }
+        n > self.picks + 2
+    }
+
+    /// Three skills that can still grow. At least one is a weapon, and at least one is not, as long as there are any.
+    #[inline(never)]
+    pub fn offer(&mut self) -> [usize; 3] {
+        let mut weapons: Vec<usize> = Vec::new();
+        let mut others: Vec<usize> = Vec::new();
+        for k in 0..SKILLS { if self.skills[k] < MAX_LEVEL { if k < POWER { weapons.push(k); } else { others.push(k); } } }
+        let mut out = [usize::MAX; 3];
+        // The places are mixed, so that the weapon is not always the same card.
+        let first = self.rng.below(3);
+        for k in 0..3 {
+            let from_weapons = match k { 0 => true, 1 => false, _ => self.rng.f() < 0.5 };
+            let list = if (from_weapons && !weapons.is_empty()) || others.is_empty() { &mut weapons } else { &mut others };
+            if list.is_empty() { continue; }
+            let j = self.rng.below(list.len());
+            out[(first + k) % 3] = list.swap_remove(j);
+        }
+        // Empty places come last.
+        let mut cards = [usize::MAX; 3];
+        let mut n = 0usize;
+        for id in out { if id != usize::MAX { cards[n] = id; n += 1; } }
+        cards
+    }
+
+    #[inline(never)]
+    pub fn learn(&mut self, skill: usize) {
+        if skill >= SKILLS || self.skills[skill] >= MAX_LEVEL { return; }
+        self.skills[skill] += 1;
+        if skill == HEALTH { self.hero.max_hp += 25.0; self.hero.hp = self.hero.max_hp; }
+        if self.picks > 0 { self.picks -= 1; }
+    }
+
+    /// Where a careful player would go: away from the crowd, along a circle.
+    #[inline(never)]
+    pub fn autopilot(&self) -> Input {
+        let (hx, hz) = (self.hero.x, self.hero.z);
+        // At first it stands and looks at the army on the hill.
+        if !self.full && self.time < CHARGE + 4.0 { return Input { x: 0.0, z: 0.0, dash: false, burst: false, fly: false }; }
+        let (mut x, mut z) = ((self.time * 0.23).sin() * 0.8, (self.time * 0.23).cos() * 0.8);
+        let (ax, bx, az, bz) = self.rows(hx, hz, 9.0);
+        for cz in az..bz + 1 {
+            for j in self.start[cz * GRID + ax] as usize..self.start[cz * GRID + bx + 1] as usize {
+                let (px, pz, _) = self.pos[j];
+                let (dx, dz) = (hx - px, hz - pz);
+                let q = dx * dx + dz * dz + 0.3;
+                x += dx / q * 0.35;
+                z += dz / q * 0.35;
+            }
+        }
+        let close = self.enemies.len() > 0 && self.nearest(hx, hz, 1.6, &[]).is_some();
+        // It takes off when its strength is back, and stays up as long as it can.
+        let fly = self.can_fly() && (self.hero.flying || self.hero.air > 0.98);
+        // At first it stays in one place in the air, so that the swarm can climb.
+        if self.hero.flying && self.hero.air > 0.35 { x = 0.0; z = 0.0; }
+        Input { x, z, dash: close && !self.hero.flying, burst: false, fly }
+    }
+}
+
+/// Something that shows on a creature that burns, twitches, bleeds or is frozen.
+struct Sign { p: V3, scale: f32, harm: Harm, from: usize, spreads: bool }
+
+/// Hurts an enemy that burns or bleeds, and returns how fast it still walks. `clear` is how much of all this is shown.
+fn suffer(e: &mut Enemy, dt: f32, power: f32, time: f32, rng: &mut Rng, clear: f32, from: usize, signs: &mut Vec<Sign>) -> f32 {
+    let mut pace = 1.0f32;
+    let p = v3(e.x, e.y + e.hop + 0.55 * e.scale, e.z);
+    let mut show = |harm: Harm, often: f32, spreads: f32, rng: &mut Rng| {
+        let spreads = rng.f() < spreads * dt;
+        if spreads || rng.f() < often * clear * dt { signs.push(Sign { p, scale: e.scale.min(2.6), harm, from, spreads }); }
+    };
+    if e.burning > 0.0 { show(Harm::Fire, 18.0, 0.35, rng); pace *= 1.35; }
+    if e.bleeding > 0.0 { show(Harm::Wound, 9.0, 0.0, rng); pace *= 0.7; }
+    if e.chilled > 0.0 { show(Harm::Frost, 1.5, 0.0, rng); pace *= 0.15; }
+    if e.shocked > 0.0 {
+        show(Harm::Shock, 14.0, 1.5, rng);
+        pace = 0.0;
+        // It twitches on the spot.
+        e.yaw += (time * 47.0 + e.seed * 90.0).sin() * 9.0 * dt;
+        e.phase += 26.0 * dt;
+    }
+    let pain = power * (if e.burning > 0.0 { 9.0 } else { 0.0 } + if e.bleeding > 0.0 { 7.0 } else { 0.0 });
+    if e.hp > 0.0 && pain > 0.0 {
+        e.hp -= pain * dt;
+        if e.hp <= 0.0 { e.kx = e.vx * 0.4; e.ky = 1.5; e.kz = e.vz * 0.4; }
+    }
+    // A frozen one hardly moves its legs.
+    if e.chilled > 0.0 { e.phase -= dt * 1.8 / e.scale.sqrt(); }
+    e.burning = (e.burning - dt).max(0.0);
+    e.shocked = (e.shocked - dt).max(0.0);
+    e.bleeding = (e.bleeding - dt).max(0.0);
+    e.chilled = (e.chilled - dt).max(0.0);
+    // Nothing holds a giant for long.
+    if e.kind == 3 { pace.max(0.6) } else { pace }
+}
+
+/// Sends an enemy across a gap, as far as such a creature can leap. If that is not enough, it falls.
+fn leap(e: &mut Enemy, hero_x: f32, hero_z: f32) {
+    let (dx, dz) = (hero_x - e.x, hero_z - e.z);
+    let away = (dx * dx + dz * dz).sqrt() + 0.1;
+    let pace = e.speed.max(7.0);
+    e.vx = dx / away * pace;
+    e.vz = dz / away * pace;
+    e.vy = 8.5 + 2.5 * e.seed;
+}
+
+/// Moves an enemy up and down on the broken ground: over the edge of a plate, across a gap, or up a cliff.
+/// Returns false where it only stands on a plate, and then nothing was done. Its place along x and z is already the new one.
+fn cross_plates(e: &mut Enemy, from_x: f32, from_z: f32, dt: f32, hero_x: f32, hero_z: f32, thuds: &mut Vec<(V3, f32)>) -> bool {
+    let (left, was_open) = foothold(from_x, from_z);
+    let (here, is_open) = foothold(e.x, e.z);
+    // The plate has fallen into the deep, and took it along.
+    if left < -30.0 || (was_open && e.hop < -16.0) {
+        e.hp = 0.0; e.end = 1; e.kx = e.vx; e.ky = e.vy.min(0.0); e.kz = e.vz;
+        return true;
+    }
+    let step = left - here;
+    if !was_open && !is_open && step.abs() < 0.35 && e.hop <= 0.0 { return false; }
+    // One that was shoved over the edge a moment ago can still leap.
+    let on_foot = e.hop <= 0.0 && e.hop > -0.3 && e.vy >= 0.0;
+    // Where a whole plate is missing, most stop at the edge and look for a way around.
+    let deep_ahead = |x: f32, z: f32| {
+        let pace = (e.vx * e.vx + e.vz * e.vz).sqrt() + 0.01;
+        left - foothold(x + e.vx / pace * 4.0, z + e.vz / pace * 4.0).0 > 12.0
+    };
+    if on_foot && (is_open || step > 12.0) && e.seed < 0.90 && deep_ahead(e.x, e.z) {
+        e.x = from_x;
+        e.z = from_z;
+        let side = if e.seed < 0.45 { 1.0 } else { -1.0 };
+        let (vx, vz) = (e.vx, e.vz);
+        e.vx = -0.4 * vx + side * vz;
+        e.vz = -0.4 * vz - side * vx;
+        return false;
+    }
+    if is_open && on_foot {
+        leap(e, hero_x, hero_z);
+        e.hop = 0.01;
+    }
+    // A giant does not get lost. It throws itself up again.
+    if e.kind == 3 && was_open && is_open && e.hop < -3.0 && e.vy < 0.0 { leap(e, hero_x, hero_z); e.vy = 14.0; }
+    let mut height = e.hop + step;
+    let climbs = e.kind == 3 || e.seed < 0.96 || !was_open;
+    // The side of the next plate is in the way.
+    if !is_open && height < -0.4 && (was_open || step < -0.35) {
+        e.x = from_x;
+        e.z = from_z;
+        if climbs { e.vy = 5.0 + 3.0 * e.seed; } else { e.vx *= -0.3; e.vz *= -0.3; }
+        height = e.hop;
+    } else if step > 2.5 && e.kind < 3 && e.tumble == 0.0 { e.tumble = 0.01; }
+    let (_, no_floor) = foothold(e.x, e.z);
+    e.hop = height + e.vy * dt;
+    e.vy -= GRAVITY * dt;
+    if e.hop <= 0.0 && !no_floor {
+        // A fall from more than four metres hurts.
+        let speed = -e.vy;
+        if speed > 9.0 { thuds.push((v3(e.x, ground(e.x, e.z) + 0.2, e.z), e.scale)); }
+        if speed > 13.0 && e.kind < 3 {
+            e.hp -= (speed - 13.0) * 3.0;
+            if e.hp <= 0.0 { e.end = 1; e.kx = e.vx; e.ky = speed * 0.25; e.kz = e.vz; }
+        }
+        e.hop = 0.0;
+        e.vy = 0.0;
+    }
+    true
+}

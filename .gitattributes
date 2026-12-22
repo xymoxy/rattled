@@ -1,0 +1,2 @@
+# GitHub does not know Rattle. Its syntax is close to Rust, so this shows the code in color and counts it.
+*.rt linguist-language=Rust

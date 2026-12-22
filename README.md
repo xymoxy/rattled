@@ -6,7 +6,7 @@
 
 Free. For Macs with Apple silicon (M1 or later) and macOS 15 or later. Nothing else to install.
 
-[![RATTLED: watch the trailer](docs/hero.gif)](https://github.com/xymoxy/rattled/releases/latest/download/RATTLED-trailer.mp4)
+<a href="https://github.com/xymoxy/rattled/releases/latest/download/RATTLED-trailer.mp4"><img src="docs/hero.gif" alt="RATTLED: watch the trailer" width="100%"></a>
 
 [Watch the full trailer](https://github.com/xymoxy/rattled/releases/latest/download/RATTLED-trailer.mp4) (67 seconds, with sound)
 
